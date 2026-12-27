@@ -1,0 +1,503 @@
+import io
+import sqlite3
+import tempfile
+import unittest
+import zipfile
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
+
+import core
+import worker
+from book_document import (
+    SourceSpan, load_document, replace_text, resolve_as_literal, save_document, set_block_kind,
+    paragraph_boundary_range, set_chapter_decision, set_join_decision, set_paragraph_decision,
+    set_removal_decision, set_review_decision, set_style,
+)
+from book_import import build_initial_document, classify_protected_heading, initialize_project
+from project_worker_lock import project_worker_lock
+
+
+def project_db(*texts):
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE pages (
+            number INTEGER PRIMARY KEY, entry TEXT NOT NULL, status TEXT NOT NULL,
+            raw_text TEXT, raw_response TEXT, error TEXT
+        );
+        CREATE TABLE suggestions (
+            id INTEGER PRIMARY KEY, page_number INTEGER NOT NULL, start INTEGER NOT NULL,
+            end INTEGER NOT NULL, original TEXT NOT NULL, replacement TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        );
+    """)
+    core.ensure_join_table(db)
+    core.ensure_chapter_tables(db)
+    core.ensure_spelling_tables(db)
+    core.ensure_page_edit_tables(db)
+    db.executemany("INSERT INTO pages VALUES (?, ?, 'complete', ?, NULL, NULL)",
+                   [(index, str(index), text) for index, text in enumerate(texts, 1)])
+    db.commit()
+    return db
+
+
+class BookImportTests(unittest.TestCase):
+    def test_formats_and_suggestions_keep_verified_source_positions(self):
+        raw = "Header\n\nThis *very* wrng &amp; **bold** \\*star\\*."
+        with closing(project_db(raw)) as db:
+            offset = raw.index("wrng")
+            db.execute("INSERT INTO suggestions VALUES (1, 1, 0, 8, ?, '', 'accepted', 0)", (raw[:8],))
+            db.execute("INSERT INTO suggestions VALUES (2, 1, ?, ?, 'wrng', 'wrong', 'pending', 0)",
+                       (offset, offset + 4))
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "This very wrng & bold *star*.")
+            self.assertTrue(any(run.text == "very" and run.italic for run in book.runs))
+            self.assertTrue(any(run.text == "bold" and run.bold for run in book.runs))
+            for run in book.runs:
+                if run.exact_source:
+                    source = run.sources[0]
+                    self.assertEqual(raw[source.start:source.end], run.text)
+            word = next(review for review in book.reviews if review.id == "suggestion-2")
+            self.assertEqual(book.text[word.start:word.end], "wrng")
+            self.assertEqual(word.sources, (SourceSpan(1, offset, offset + 4),))
+            removal = next(review for review in book.reviews if review.id == "suggestion-1")
+            self.assertEqual((removal.kind, removal.status), ("removal", "accepted"))
+            restored = set_removal_decision(book, removal.id, "rejected")
+            self.assertTrue(restored.text.startswith("Header\n\n"))
+            removed_again = set_removal_decision(restored, removal.id, "accepted")
+            self.assertEqual(removed_again.text, book.text)
+            self.assertEqual(db.execute("SELECT raw_text FROM pages").fetchone()[0], raw)
+
+    def test_numbered_removal_can_be_restored_with_exact_source(self):
+        for heading in ("2.\n\n", "2)\n\n"):
+            with self.subTest(heading=heading), closing(project_db(heading + "Body text.")) as db:
+                db.execute("INSERT INTO suggestions VALUES (1, 1, 0, ?, ?, '', 'accepted', 0)",
+                           (len(heading), heading))
+                book, _ = build_initial_document(db)
+                self.assertEqual(book.text, "Body text.")
+                restored = set_removal_decision(book, "suggestion-1", "rejected")
+                self.assertEqual(restored.text, heading + "Body text.")
+                self.assertEqual(restored.reviews[0].status, "rejected")
+                self.assertTrue(restored.runs[0].exact_source)
+                self.assertEqual(restored.runs[0].sources, (SourceSpan(1, 0, len(heading)),))
+                self.assertEqual(restored.blocks[0].kind, "paragraph")
+                removed_again = set_removal_decision(restored, "suggestion-1", "accepted")
+                self.assertEqual(removed_again.text, book.text)
+                self.assertEqual(removed_again.reviews[0].status, "accepted")
+
+    def test_word_join_preserves_page_marker_inside_a_paragraph(self):
+        with closing(project_db("The rain-", "bow came.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'accepted', 'accepted')")
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "The rainbow came.")
+            self.assertEqual(book.markers[1].position, 8)
+            self.assertEqual(len(book.blocks), 1)
+            self.assertEqual(next(review for review in book.reviews if review.kind == "join").status, "accepted")
+            self.assertTrue(any(run.exact_source and run.sources[0].page == 2 for run in book.runs))
+
+    def test_suggestion_changed_by_word_join_remains_unmapped(self):
+        with closing(project_db("The rain-", "bow came.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'accepted', 'accepted')")
+            db.execute("INSERT INTO suggestions VALUES (1, 1, 4, 8, 'rain', 'reign', 'pending', 0)")
+            book, _ = build_initial_document(db)
+            suggestion = next(review for review in book.reviews if review.id == "suggestion-1")
+            self.assertEqual(suggestion.status, "pending")
+            self.assertIsNone(suggestion.start)
+            with self.assertRaisesRegex(ValueError, "no longer matches"):
+                set_review_decision(book, suggestion.id, "accepted")
+
+    def test_formatted_word_join_and_paragraph_continuation(self):
+        with closing(project_db("*rain-", "bow* came.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'accepted', 'accepted')")
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "rainbow came.")
+            self.assertEqual(book.markers[1].position, 4)
+            self.assertTrue(all(run.italic for run in book.runs if "rain" in run.text or "bow" in run.text))
+        with closing(project_db("The adventure", "continues now.")) as db:
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "The adventure continues now.")
+            self.assertEqual(book.markers[1].position, len("The adventure "))
+            self.assertEqual(len(book.blocks), 1)
+
+    def test_initial_document_suggests_formatted_page_ending_word_join(self):
+        with closing(project_db("The *Rain-*", "*bow* fell.")) as db:
+            book, _ = build_initial_document(db)
+            join, = (review for review in book.reviews if review.kind == "join")
+            self.assertEqual((join.status, join.original, join.replacement), ("pending", "Rain-bow", "Rainbow"))
+            joined = set_join_decision(book, join.id, "accepted")
+            self.assertEqual(joined.text, "The Rainbow fell.")
+            self.assertTrue(all(run.italic for run in joined.runs if "Rain" in run.text or "bow" in run.text))
+            self.assertEqual(db.execute("SELECT count(*) FROM page_joins").fetchone()[0], 0)
+
+    def test_join_decisions_preserve_both_pages_and_are_reversible(self):
+        with closing(project_db("The rain-", "bow came.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'pending', 'pending')")
+            book, _ = build_initial_document(db)
+            joined = set_join_decision(book, "join-1", "accepted")
+            self.assertEqual(joined.text, "The rainbow came.")
+            self.assertEqual(joined.markers[1].position, 8)
+            rejected = set_join_decision(joined, "join-1", "rejected")
+            self.assertEqual(rejected.text, book.text)
+            self.assertEqual(rejected.markers[1].position, 11)
+            self.assertEqual(set_join_decision(rejected, "join-1", "accepted").text, joined.text)
+
+    def test_join_retains_formatting_and_refuses_stale_edits(self):
+        with closing(project_db("The *rain-*", "*bow* fell.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'pending', 'pending')")
+            book, _ = build_initial_document(db)
+            joined = set_join_decision(book, "join-1", "accepted")
+            self.assertEqual(joined.text, "The rainbow fell.")
+            self.assertTrue(all(run.italic for run in joined.runs if "rain" in run.text or "bow" in run.text))
+            changed = replace_text(joined, 5, 6, "X")
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                set_join_decision(changed, "join-1", "rejected")
+
+    def test_paragraph_warning_navigation_and_reversible_decisions(self):
+        with closing(project_db("The *bright* path-", "continues **here**.")) as db:
+            book, _ = build_initial_document(db)
+            join = next(review for review in book.reviews if review.kind == "join")
+            book = set_join_decision(book, join.id, "rejected")
+            warning = next(review for review in book.reviews if review.kind == "boundary")
+            start, end = paragraph_boundary_range(book, warning)
+            self.assertEqual(book.text[start:end], "\n\n")
+            continued = set_paragraph_decision(book, warning.id, "continue")
+            self.assertEqual(continued.text, "The bright path- continues here.")
+            self.assertTrue(any(run.text == "bright" and run.italic for run in continued.runs))
+            self.assertTrue(any(run.text == "here" and run.bold for run in continued.runs))
+            self.assertEqual(continued.markers[1].position, len("The bright path- "))
+            decision = next(review for review in continued.reviews if review.id == warning.id)
+            self.assertEqual((decision.status, decision.replacement), ("accepted", "continue"))
+            separated = set_paragraph_decision(continued, warning.id, "separate")
+            self.assertEqual(separated.text, book.text)
+            self.assertEqual(len(separated.blocks), 2)
+            self.assertEqual(separated.markers[1].position, book.markers[1].position)
+
+    def test_boundary_word_warning_requires_join_decision_and_is_resolved_with_it(self):
+        with closing(project_db("The rain-", "bow fell.")) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'pending', 'pending')")
+            book, _ = build_initial_document(db)
+            warning = next(review for review in book.reviews if review.kind == "boundary")
+            with self.assertRaisesRegex(ValueError, "word join"):
+                set_paragraph_decision(book, warning.id, "continue")
+            joined = set_join_decision(book, "join-1", "accepted")
+            self.assertEqual(next(r for r in joined.reviews if r.id == warning.id).status, "accepted")
+            old_warning = replace(joined, reviews=tuple(
+                replace(review, status="pending") if review.id == warning.id else review
+                for review in joined.reviews
+            ))
+            resolved = set_join_decision(old_warning, "join-1", "accepted")
+            self.assertEqual(resolved.text, joined.text)
+            self.assertEqual(next(r for r in resolved.reviews if r.id == warning.id).status, "accepted")
+            rejected = set_join_decision(book, "join-1", "rejected")
+            self.assertEqual(next(r for r in rejected.reviews if r.id == warning.id).status, "accepted")
+            continued = set_paragraph_decision(rejected, warning.id, "continue")
+            self.assertEqual(continued.text, "The rain- bow fell.")
+            separated = set_paragraph_decision(continued, warning.id, "separate")
+            self.assertEqual(separated.text, book.text)
+            joined_again = set_join_decision(continued, "join-1", "accepted")
+            self.assertEqual(joined_again.text, "The rainbow fell.")
+            split_again = set_join_decision(joined_again, "join-1", "rejected")
+            self.assertEqual(split_again.text, continued.text)
+            self.assertEqual(next(r for r in split_again.reviews if r.id == warning.id).status, "accepted")
+
+    def test_paragraph_boundary_refuses_edited_seams_and_structural_blocks(self):
+        with closing(project_db("The path-", "continues.")) as db:
+            book, _ = build_initial_document(db)
+            join = next(review for review in book.reviews if review.kind == "join")
+            book = set_join_decision(book, join.id, "rejected")
+            warning = next(r for r in book.reviews if r.kind == "boundary")
+            start, end = paragraph_boundary_range(book, warning)
+            changed = replace_text(book, start, end, "unknown")
+            with self.assertRaises(ValueError):
+                set_paragraph_decision(changed, warning.id, "continue")
+            heading = set_block_kind(book, book.blocks[1].id, "chapter")
+            with self.assertRaisesRegex(ValueError, "ordinary"):
+                set_paragraph_decision(heading, warning.id, "continue")
+            protected = replace(book, blocks=tuple(
+                replace(block, protected=True) if block.id == book.blocks[0].id else block
+                for block in book.blocks
+            ))
+            with self.assertRaisesRegex(ValueError, "unprotected"):
+                set_paragraph_decision(protected, warning.id, "continue")
+            moved = replace(book, markers=(book.markers[0], replace(
+                book.markers[1], position=book.markers[1].position + 2
+            )))
+            with self.assertRaisesRegex(ValueError, "unique source"):
+                set_paragraph_decision(moved, warning.id, "continue")
+
+    def test_accepted_chapter_and_unsupported_markup_are_preserved(self):
+        with closing(project_db("CHAPTER ONE\n\nAn [unusual](https://example.test) link.")) as db:
+            db.execute("INSERT INTO chapters VALUES (1, 1, 0, 'CHAPTER ONE', 'marker', "
+                       "'accepted', 'accepted', 'heading-1')")
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.blocks[0].kind, "chapter")
+            chapter = next(review for review in book.reviews if review.kind == "chapter")
+            self.assertEqual((chapter.start, chapter.end), (0, 11))
+            self.assertEqual(book.text[:11], "CHAPTER ONE")
+            protected = next(block for block in book.blocks if block.protected)
+            self.assertIn("[unusual](https://example.test)", book.text[protected.start:protected.end])
+            self.assertTrue(any(review.kind == "unsupported" for review in book.reviews))
+            with self.assertRaisesRegex(ValueError, "protected"):
+                replace_text(book, protected.start, protected.start + 1, "X")
+            with self.assertRaisesRegex(ValueError, "protected"):
+                set_style(book, protected.start, protected.end, bold=True)
+            issue = next(review for review in book.reviews if review.kind == "unsupported")
+            resolved = resolve_as_literal(book, issue.id)
+            self.assertFalse(next(block for block in resolved.blocks if block.id == protected.id).protected)
+            self.assertEqual(resolved.text, book.text)
+
+    def test_chapter_candidate_changes_keep_title_and_validate_descendants(self):
+        with closing(project_db("CHAPTER ONE\n\nDetails")) as db:
+            db.execute("INSERT INTO chapters VALUES (1, 1, 0, 'CHAPTER ONE', 'marker', "
+                       "'pending', 'pending', 'heading-1')")
+            book, _ = build_initial_document(db)
+            accepted = set_chapter_decision(book, "chapter-1", "accepted")
+            self.assertEqual(accepted.blocks[0].kind, "chapter")
+            self.assertEqual(accepted.text, book.text)
+            rejected = set_chapter_decision(accepted, "chapter-1", "rejected")
+            self.assertEqual(rejected.blocks[0].kind, "paragraph")
+            with_section = set_block_kind(accepted, accepted.blocks[1].id, "section")
+            with self.assertRaisesRegex(ValueError, "preceding chapter"):
+                set_chapter_decision(with_section, "chapter-1", "rejected")
+
+    def test_chapter_candidates_with_same_title_use_source_anchor(self):
+        raw = "CHAPTER ONE\n\nText\n\nCHAPTER ONE"
+        with closing(project_db(raw)) as db:
+            db.execute("INSERT INTO chapters VALUES (1, 1, ?, 'CHAPTER ONE', 'marker', "
+                       "'pending', 'pending', 'heading-1')", (raw.rfind("CHAPTER ONE"),))
+            book, _ = build_initial_document(db)
+            review = next(item for item in book.reviews if item.id == "chapter-1")
+            self.assertEqual((review.start, review.end), (book.blocks[-1].start, book.blocks[-1].end))
+            accepted = set_chapter_decision(book, review.id, "accepted")
+            self.assertEqual(accepted.blocks[-1].kind, "chapter")
+            self.assertEqual(accepted.blocks[0].kind, "paragraph")
+
+    def test_incomplete_or_gapped_pages_are_rejected(self):
+        with closing(project_db("First", "Second")) as db:
+            db.execute("UPDATE pages SET status = 'failed' WHERE number = 2")
+            with self.assertRaisesRegex(ValueError, "Complete all selected pages"):
+                build_initial_document(db)
+            db.execute("UPDATE pages SET status = 'complete', number = 3 WHERE number = 2")
+            with self.assertRaisesRegex(ValueError, "missing page"):
+                build_initial_document(db)
+
+    def test_line_breaks_scene_breaks_and_unclassified_headings(self):
+        with closing(project_db("First line\ncontinues  \nnew line.\n\n---\n\n# Unknown heading")) as db:
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "First line continues\nnew line.\n\n\n\n# Unknown heading")
+            self.assertEqual([block.kind for block in book.blocks], ["paragraph", "scene_break", "paragraph"])
+            self.assertTrue(book.blocks[-1].protected)
+            self.assertTrue(book.blocks[1].sources)
+
+    def test_heading_classification_rejects_unsupported_markup_and_invalid_hierarchy(self):
+        with closing(project_db("# `Not supported`")) as db:
+            book, _ = build_initial_document(db)
+            with self.assertRaisesRegex(ValueError, "cannot be converted safely"):
+                classify_protected_heading(book, book.blocks[0].id, "part")
+            self.assertTrue(book.blocks[0].protected)
+        with closing(project_db("# **Section**")) as db:
+            book, _ = build_initial_document(db)
+            with self.assertRaisesRegex(ValueError, "preceding chapter"):
+                classify_protected_heading(book, book.blocks[0].id, "section")
+            self.assertTrue(book.blocks[0].protected)
+
+    def test_heading_classification_preserves_page_markers_and_exact_source(self):
+        raw = "# **Part One**"
+        with closing(project_db(raw, "Next page.")) as db:
+            book, _ = build_initial_document(db)
+            changed = classify_protected_heading(book, book.blocks[0].id, "part")
+            self.assertEqual(changed.text, "Part One\n\nNext page.")
+            self.assertEqual(changed.markers[0].position, 0)
+            self.assertEqual(changed.markers[1].position, len("Part One\n\n"))
+            first = changed.runs[0]
+            self.assertTrue(first.bold)
+            self.assertTrue(first.exact_source)
+            self.assertEqual(raw[first.sources[0].start:first.sources[0].end], first.text)
+
+    def test_existing_spelling_decisions_and_quote_survive_import(self):
+        raw = "> A *wrng* word."
+        with closing(project_db(raw)) as db:
+            start = raw.index("wrng")
+            db.execute("INSERT INTO suggestions VALUES (1, 1, ?, ?, 'wrng', 'wrong', 'accepted', 0)",
+                       (start, start + 4))
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "A wrong word.")
+            self.assertEqual(book.blocks[0].kind, "quote")
+            review = next(item for item in book.reviews if item.id == "suggestion-1")
+            self.assertEqual(book.text[review.start:review.end], "wrong")
+            reverted = set_review_decision(book, review.id, "rejected")
+            self.assertEqual(reverted.text, "A wrng word.")
+            self.assertTrue(any(run.text == "wrng" and run.italic for run in reverted.runs))
+
+    def test_explicit_boundary_decision_and_evidence_survive_import(self):
+        left, right = "An unfinished sentence", "continues here."
+        with closing(project_db(left, right)) as db:
+            db.execute("INSERT INTO paragraph_boundaries VALUES (1, 2, 'separate', ?, ?)", (left, right))
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, left + "\n\n" + right)
+            self.assertEqual(len(book.blocks), 2)
+            review = next(item for item in book.reviews if item.id == "boundary-1")
+            self.assertEqual(review.replacement, "separate")
+            self.assertEqual(dict(review.details)["left_edge"], left)
+            self.assertEqual(dict(review.details)["right_edge"], right)
+
+    def test_unsupported_inline_markup_and_missing_replacement_remain_reviewable(self):
+        raw = "Some `code` and quik."
+        with closing(project_db(raw)) as db:
+            start = raw.index("quik")
+            db.execute("INSERT INTO suggestions VALUES (1, 1, ?, ?, 'quik', 'quik', 'pending', 1)",
+                       (start, start + 4))
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, raw)
+            self.assertTrue(book.blocks[0].protected)
+            issue = next(review for review in book.reviews if review.id == "suggestion-1")
+            self.assertIsNone(issue.replacement)
+            self.assertEqual(book.text[issue.start:issue.end], "quik")
+            with self.assertRaisesRegex(ValueError, "no replacement"):
+                set_review_decision(book, issue.id, "accepted")
+
+    def test_unmapped_reference_definitions_and_nested_blocks_are_not_discarded(self):
+        for raw in ("[ref]: https://example.test\n\nOrdinary text.",
+                    "> - item\n", "First\r\n\r\nSecond"):
+            with self.subTest(raw=raw), closing(project_db(raw)) as db:
+                book, _ = build_initial_document(db)
+                self.assertIn(raw.rstrip("\r\n"), book.text)
+                self.assertTrue(any(block.protected for block in book.blocks))
+                self.assertTrue(any(review.kind == "unsupported" for review in book.reviews))
+
+    def test_unicode_line_separator_does_not_shift_block_offsets(self):
+        with closing(project_db("First\u2028line\n\nSecond")) as db:
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "First\u2028line\n\nSecond")
+            self.assertEqual(len(book.blocks), 2)
+
+
+class ProjectInitializationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=core.ROOT, prefix="test-book-init-")
+        self.root = Path(self.temporary.name)
+        self.workspaces = patch.object(core, "WORKSPACES", self.root / "workspaces")
+        self.workspaces.start()
+        source = self.root / "book.cbz"
+        image = io.BytesIO()
+        Image.new("RGB", (20, 20), "white").save(image, format="PNG")
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("page.png", image.getvalue())
+            archive.writestr("page2.png", image.getvalue())
+        self.source = source
+
+    def tearDown(self):
+        self.workspaces.stop()
+        self.temporary.cleanup()
+
+    def project(self, *, whole_book, last=1):
+        return core.create_project(self.source, core.inspect_source(self.source), 1, last,
+                                   whole_book=whole_book)
+
+    def complete(self, project, raw="A wrng word."):
+        with core.connect(project) as db:
+            db.execute("UPDATE pages SET status = 'complete', raw_text = ?, raw_response = ? WHERE number = 1",
+                       (raw, "raw response"))
+            start = raw.index("wrng")
+            db.execute("INSERT INTO suggestions (page_number, start, end, original, replacement) "
+                       "VALUES (1, ?, ?, 'wrng', 'wrong')", (start, start + 4))
+
+    def test_initialization_is_atomic_and_never_rebuilds_saved_edits(self):
+        project = self.project(whole_book=True)
+        self.complete(project)
+        original, revision = initialize_project(project)
+        self.assertEqual((original.text, revision), ("A wrng word.", 0))
+        changed = set_review_decision(original, original.reviews[0].id, "accepted")
+        with core.connect(project) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(save_document(db, revision, changed), 1)
+        self.assertEqual(initialize_project(project), (changed, 1))
+        with core.connect(project) as db:
+            self.assertEqual(load_document(db), (changed, 1))
+            self.assertEqual(db.execute("SELECT raw_text, raw_response FROM pages").fetchone()[:],
+                             ("A wrng word.", "raw response"))
+        with self.assertRaisesRegex(ValueError, "legacy editor"):
+            core.set_decision(project, 1, "rejected")
+        with self.assertRaisesRegex(ValueError, "legacy editor"):
+            core.recheck_page_spelling(project, 1, lambda text: [])
+        with self.assertRaisesRegex(ValueError, "legacy editor"):
+            core.save_dictionary(project, ["word"])
+        with self.assertRaisesRegex(ValueError, "legacy editor"):
+            core.preview_book(project)
+
+    def test_existing_projects_are_not_converted(self):
+        project = self.project(whole_book=False)
+        self.complete(project)
+        before = (project / "project.sqlite3").read_bytes()
+        with self.assertRaisesRegex(ValueError, "migration"):
+            initialize_project(project)
+        self.assertEqual((project / "project.sqlite3").read_bytes(), before)
+        self.assertFalse((project / ".ocr-worker.lock").exists())
+
+    def test_missing_last_selected_page_cannot_initialize(self):
+        project = self.project(whole_book=True, last=2)
+        with core.connect(project) as db:
+            db.execute("UPDATE pages SET status = 'complete', raw_text = 'text'")
+            db.execute("DELETE FROM pages WHERE number = 2")
+        with self.assertRaisesRegex(ValueError, "selected page sequence"):
+            initialize_project(project)
+        with core.connect(project) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'book_document'"
+            ).fetchone())
+
+    def test_selected_range_can_start_after_the_first_source_page(self):
+        project = core.create_project(self.source, core.inspect_source(self.source), 2, 2, whole_book=True)
+        with core.connect(project) as db:
+            db.execute("UPDATE pages SET status = 'complete', raw_text = 'Selected page' WHERE number = 2")
+        book, _ = initialize_project(project)
+        self.assertEqual(book.text, "Selected page")
+        self.assertEqual(book.markers[0].page, 2)
+        self.assertEqual(book.runs[0].sources[0].page, 2)
+
+    def test_incomplete_worker_and_failed_write_never_create_document(self):
+        project = self.project(whole_book=True)
+        with self.assertRaisesRegex(ValueError, "Complete all selected pages"):
+            initialize_project(project)
+        self.complete(project)
+        with project_worker_lock(project):
+            with self.assertRaisesRegex(RuntimeError, "worker is still running"):
+                initialize_project(project)
+            with (patch("worker.set_low_priority"), patch("sys.argv", ["worker.py", str(project)]),
+                  self.assertRaisesRegex(RuntimeError, "worker is still running")):
+                worker.main()
+
+        def fail_after_schema(db, book):
+            db.execute("CREATE TABLE book_document (id INTEGER)")
+            raise RuntimeError("Simulated write failure")
+
+        with patch("book_import.create_document", side_effect=fail_after_schema):
+            with self.assertRaisesRegex(RuntimeError, "Simulated write failure"):
+                initialize_project(project)
+        with core.connect(project) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'book_document'"
+            ).fetchone())
+        self.assertEqual(initialize_project(project)[0].text, "A wrng word.")
+        with patch("worker.emit"), self.assertRaisesRegex(ValueError, "legacy editor"):
+            worker.run_project(project, False)
+
+    def test_protected_issues_survive_reopening(self):
+        project = self.project(whole_book=True)
+        self.complete(project, "A `special` wrng word.")
+        book, _ = initialize_project(project)
+        self.assertTrue(book.blocks[0].protected)
+        with core.connect(project) as db:
+            reopened, _ = load_document(db)
+            self.assertEqual(reopened, book)
+            self.assertEqual(db.execute("SELECT version FROM book_document").fetchone()[0], 3)
+        with self.assertRaisesRegex(ValueError, "protected"):
+            replace_text(reopened, 0, 1, "X")
+
+
+if __name__ == "__main__":
+    unittest.main()

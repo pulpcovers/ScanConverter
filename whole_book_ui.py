@@ -1,0 +1,1165 @@
+"""Whole-book editing interface backed by the persistent document."""
+
+import html
+import io
+import json
+import sqlite3
+import sys
+import zipfile
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+from pathlib import Path
+
+from PySide6.QtCore import QMimeData, QProcess, QThread, Qt, QTimer
+from PySide6.QtGui import (
+    QColor, QCloseEvent, QFont, QKeyEvent, QKeySequence, QPixmap, QShortcut, QTextBlockFormat,
+    QTextCharFormat, QTextCursor,
+)
+from PySide6.QtWidgets import (
+    QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QPushButton, QScrollArea, QSplitter, QTextEdit, QVBoxLayout, QWidget,
+)
+
+import core
+from book_document import (
+    BookText, Review, boundary_pages, boundary_word_join, insert_scene_break, load_document, move_history,
+    paragraph_boundary_range, remove_scene_break, replace_text,
+    resolve_as_literal, save_document, set_block_alignment, set_block_kind, set_chapter_decision,
+    set_dictionary, set_join_decision, set_paragraph_decision, set_removal_decision,
+    set_review_decision, set_review_replacement, set_style,
+)
+from book_import import classify_protected_heading, initialize_project
+from book_spellcheck import recheck_book
+from dictionary_utils import dictionary_key
+from project_files import PROJECTS, PROJECT_EXTENSION, create_project_file, read_project_file
+
+
+class _Projection:
+    def __init__(self, book: BookText):
+        source = book.text
+        scenes = {block.start for block in book.blocks if block.kind == "scene_break"}
+        self.synthetic: list[bool] = []
+        self.to_model: Sequence[int]
+        self.to_display: Sequence[int]
+        self.qt: Sequence[int]
+        if not scenes:
+            self.text = source
+            self.to_model = self.to_display = range(len(source) + 1)
+        else:
+            chars: list[str] = []
+            to_model = [0]
+            to_display = [0] * (len(source) + 1)
+            for index in range(len(source) + 1):
+                if index in scenes:
+                    for char in "* * *":
+                        chars.append(char)
+                        self.synthetic.append(True)
+                        to_model.append(index)
+                to_display[index] = len(chars)
+                if index < len(source):
+                    chars.append(source[index])
+                    self.synthetic.append(False)
+                    to_model.append(index + 1)
+            self.text = "".join(chars)
+            self.to_model, self.to_display = to_model, to_display
+        if len(self.text.encode("utf-16-le", errors="surrogatepass")) == 2 * len(self.text):
+            self.qt = range(len(self.text) + 1)
+        else:
+            qt = [0]
+            for char in self.text:
+                qt.append(qt[-1] + (2 if ord(char) > 0xFFFF else 1))
+            self.qt = qt
+
+    def python_position(self, qt_position: int) -> int:
+        index = bisect_left(self.qt, qt_position)
+        if index >= len(self.qt) or self.qt[index] != qt_position:
+            raise ValueError("The selection splits a Unicode character.")
+        return index
+
+    def selection(self, start: int, end: int) -> tuple[int, int]:
+        first, last = self.python_position(start), self.python_position(end)
+        if self.synthetic and any(self.synthetic[first:last]):
+            raise ValueError("Use the scene-break control to change a scene break.")
+        if first == last and 0 < first < len(self.synthetic) and self.synthetic[first - 1] and self.synthetic[first]:
+            raise ValueError("Use the scene-break control to change a scene break.")
+        return self.to_model[first], self.to_model[last]
+
+
+def _changed_span(old: str, new: str) -> tuple[int, int, int]:
+    limit = min(len(old), len(new))
+    prefix = 0
+    chunk = 4096
+    while prefix + chunk <= limit and old[prefix:prefix + chunk] == new[prefix:prefix + chunk]:
+        prefix += chunk
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    old_end, new_end = len(old), len(new)
+    while (old_end - chunk >= prefix and new_end - chunk >= prefix
+           and old[old_end - chunk:old_end] == new[new_end - chunk:new_end]):
+        old_end -= chunk
+        new_end -= chunk
+    while old_end > prefix and new_end > prefix and old[old_end - 1] == new[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+    return prefix, old_end, new_end
+
+
+class _BookEdit(QTextEdit):
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            cursor = self.textCursor()
+            cursor.insertText("\n" if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else "\n\n")
+            self.setTextCursor(cursor)
+            return
+        super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source: QMimeData) -> None:
+        if not source.hasText():
+            QMessageBox.warning(self, "Paste unavailable", "Only plain text can be pasted.")
+            return
+        if source.hasHtml() and QMessageBox.question(
+            self, "Paste as plain text?",
+            "Pasted formatting is not supported. Paste only the text?",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.insertPlainText(source.text())
+
+
+class _SpellingThread(QThread):
+    def __init__(self, book: BookText, revision: int, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.book = book
+        self.revision = revision
+        self.result: BookText | None = None
+        self.error = ""
+
+    def run(self) -> None:
+        from language_tool import language_tool
+
+        try:
+            with language_tool() as checker:
+                self.result = recheck_book(self.book, checker)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.error = str(exc)
+
+
+class WholeBookWindow(QMainWindow):
+    def __init__(self, preflight_class=None, file_task_dialog_class=None) -> None:
+        super().__init__()
+        self.setWindowTitle("ScanConverter - whole-book editor")
+        self.resize(1500, 900)
+        self.project: Path | None = None
+        self.book: BookText | None = None
+        self.revision = 0
+        self.projection: _Projection | None = None
+        self.worker: QProcess | None = None
+        self.spelling_worker: _SpellingThread | None = None
+        self.worker_error = ""
+        self.worker_stderr = ""
+        self.unsaved = False
+        self.rendering = False
+        self.following = True
+        self.scan_number: int | None = None
+        self.pending_issue_rows: list[int] = []
+        self.typing_style: tuple[bool, bool] | None = None
+        self.typing_cursor: int | None = None
+        self.preflight_class = preflight_class
+        self.file_task_dialog_class = file_task_dialog_class
+        self.follow_timer = QTimer(self)
+        self.follow_timer.setSingleShot(True)
+        self.follow_timer.setInterval(120)
+        self.follow_timer.timeout.connect(self.update_follow_scan)
+
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        toolbar = QHBoxLayout()
+        self.import_button = QPushButton("Import")
+        menu = QMenu(self.import_button)
+        menu.addAction("PDF or archive...", self.import_file)
+        menu.addAction("Image folder...", self.import_folder)
+        self.import_button.setMenu(menu)
+        self.open_button = QPushButton("Open project")
+        self.process_button = QPushButton("Process / retry pages")
+        self.dictionary_button = QPushButton("Project dictionary...")
+        self.recheck_button = QPushButton("Recheck spelling")
+        self.undo_button = QPushButton("Undo")
+        self.redo_button = QPushButton("Redo")
+        self.reload_button = QPushButton("Reload saved")
+        for button in (self.import_button, self.open_button, self.process_button, self.dictionary_button,
+                       self.recheck_button,
+                       self.undo_button, self.redo_button, self.reload_button):
+            toolbar.addWidget(button)
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+        self.status = QLabel("Import a book or open a new-model project.")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        splitter = QSplitter()
+        layout.addWidget(splitter, 1)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.addWidget(QLabel("Pages"))
+        self.pages = QListWidget()
+        left_layout.addWidget(self.pages)
+        left_layout.addWidget(QLabel("Book outline"))
+        self.outline = QListWidget()
+        left_layout.addWidget(self.outline)
+        splitter.addWidget(left)
+        scan = QWidget()
+        scan_layout = QVBoxLayout(scan)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.image = QLabel("Source page")
+        self.image.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
+        scroll.setWidget(self.image)
+        scan_layout.addWidget(scroll, 1)
+        scan_controls = QHBoxLayout()
+        self.previous = QPushButton("Previous scan")
+        self.next = QPushButton("Next scan")
+        self.follow = QPushButton("Follow text")
+        self.scan_label = QLabel("No scan selected")
+        for widget in (self.previous, self.next, self.follow, self.scan_label):
+            scan_controls.addWidget(widget)
+        scan_layout.addLayout(scan_controls)
+        splitter.addWidget(scan)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        formatting = QHBoxLayout()
+        self.bold_button = QPushButton("Bold")
+        self.italic_button = QPushButton("Italic")
+        self.part_button = QPushButton("Part")
+        self.chapter_button = QPushButton("Chapter")
+        self.section_button = QPushButton("Section")
+        self.normal_button = QPushButton("Normal text")
+        self.quote_button = QPushButton("Quote")
+        self.center_button = QPushButton("Center")
+        self.scene_button = QPushButton("Scene break")
+        for button in (self.bold_button, self.italic_button, self.part_button, self.chapter_button,
+                       self.section_button, self.normal_button, self.quote_button, self.center_button,
+                       self.scene_button):
+            formatting.addWidget(button)
+        right_layout.addLayout(formatting)
+        self.editor = _BookEdit()
+        self.editor.setUndoRedoEnabled(False)
+        self.editor.setAcceptRichText(False)
+        right_layout.addWidget(self.editor, 3)
+        right_layout.addWidget(QLabel("Review issues"))
+        self.issues = QListWidget()
+        right_layout.addWidget(self.issues, 1)
+        self.boundary_controls = QWidget()
+        boundary_layout = QHBoxLayout(self.boundary_controls)
+        boundary_layout.setContentsMargins(0, 0, 0, 0)
+        self.boundary_status = QLabel()
+        self.boundary_status.setWordWrap(True)
+        self.boundary_status.setTextFormat(Qt.TextFormat.PlainText)
+        boundary_layout.addWidget(self.boundary_status, 1)
+        self.continue_paragraph = QPushButton("Continue paragraph")
+        self.separate_paragraphs = QPushButton("Separate paragraphs")
+        boundary_layout.addWidget(self.continue_paragraph)
+        boundary_layout.addWidget(self.separate_paragraphs)
+        right_layout.addWidget(self.boundary_controls)
+        decisions = QHBoxLayout()
+        self.next_issue = QPushButton("Next issue")
+        self.accept = QPushButton("Accept")
+        self.reject = QPushButton("Reject")
+        self.correction = QPushButton("Custom correction...")
+        self.mark_correct = QPushButton("Mark word correct")
+        self.literal = QPushButton("Keep markup as literal text")
+        for button in (self.next_issue, self.accept, self.reject, self.correction, self.mark_correct, self.literal):
+            decisions.addWidget(button)
+        right_layout.addLayout(decisions)
+        splitter.addWidget(right)
+        splitter.setSizes([220, 500, 780])
+
+        self.open_button.clicked.connect(self.open_project)
+        self.process_button.clicked.connect(self.start_processing)
+        self.dictionary_button.clicked.connect(self.edit_dictionary)
+        self.recheck_button.clicked.connect(self.start_recheck)
+        self.undo_button.clicked.connect(lambda: self.history(True))
+        self.redo_button.clicked.connect(lambda: self.history(False))
+        self.reload_button.clicked.connect(self.reload_saved)
+        self.pages.currentItemChanged.connect(self.page_selected)
+        self.previous.clicked.connect(lambda: self.browse(-1))
+        self.next.clicked.connect(lambda: self.browse(1))
+        self.follow.clicked.connect(self.follow_text)
+        self.editor.textChanged.connect(self.text_changed)
+        self.editor.cursorPositionChanged.connect(self.cursor_changed)
+        self.outline.itemClicked.connect(self.go_to_outline)
+        self.outline.itemActivated.connect(self.go_to_outline)
+        self.issues.itemSelectionChanged.connect(self.issue_selected)
+        self.next_issue.clicked.connect(self.select_next_issue)
+        self.accept.clicked.connect(lambda: self.decide("accepted"))
+        self.reject.clicked.connect(lambda: self.decide("rejected"))
+        self.correction.clicked.connect(self.custom_correction)
+        self.mark_correct.clicked.connect(self.mark_word_correct)
+        self.literal.clicked.connect(self.keep_literal)
+        self.continue_paragraph.clicked.connect(lambda: self.change_paragraph("continue"))
+        self.separate_paragraphs.clicked.connect(lambda: self.change_paragraph("separate"))
+        self.bold_button.clicked.connect(lambda: self.toggle_style("bold"))
+        self.italic_button.clicked.connect(lambda: self.toggle_style("italic"))
+        for button, kind in ((self.part_button, "part"), (self.chapter_button, "chapter"),
+                             (self.section_button, "section"), (self.normal_button, "paragraph"),
+                             (self.quote_button, "quote")):
+            button.clicked.connect(lambda checked=False, kind=kind: self.change_kind(kind))
+        self.center_button.clicked.connect(self.center_block)
+        self.scene_button.clicked.connect(self.change_scene)
+        self.shortcuts = []
+        for sequence, action in ((QKeySequence.StandardKey.Undo, lambda: self.history(True)),
+                                 (QKeySequence.StandardKey.Redo, lambda: self.history(False)),
+                                 (QKeySequence.StandardKey.Bold, lambda: self.toggle_style("bold")),
+                                 (QKeySequence.StandardKey.Italic, lambda: self.toggle_style("italic"))):
+            shortcut = QShortcut(QKeySequence(sequence), self.editor)
+            shortcut.activated.connect(action)
+            self.shortcuts.append(shortcut)
+        for key, action in (("A", lambda: self.decide("accepted")),
+                            ("R", lambda: self.decide("rejected")), ("Space", self.select_next_issue)):
+            shortcut = QShortcut(QKeySequence(key), self.issues)
+            shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
+            shortcut.activated.connect(action)
+            self.shortcuts.append(shortcut)
+        self.update_controls()
+
+    def error(self, title: str, message: object) -> None:
+        QMessageBox.critical(self, title, str(message))
+
+    def update_controls(self) -> None:
+        ready = self.book is not None and self.projection is not None and self.worker is None
+        can_command = ready and not self.unsaved
+        self.editor.setReadOnly(not ready)
+        self.import_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
+        self.open_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
+        self.process_button.setEnabled(self.project is not None and self.worker is None and self.book is None)
+        self.reload_button.setEnabled(self.unsaved and self.worker is None)
+        self.recheck_button.setEnabled(can_command and self.spelling_worker is None)
+        self.next_issue.setEnabled(ready and bool(self.pending_issue_rows))
+        for button in (self.dictionary_button, self.undo_button, self.redo_button, self.bold_button,
+                       self.italic_button, self.part_button, self.chapter_button, self.section_button,
+                       self.normal_button, self.quote_button, self.center_button, self.scene_button):
+            button.setEnabled(can_command)
+        review = self.current_issue()
+        spelling = bool(can_command and review and review.kind == "spelling"
+                        and review.status != "stale" and review.start is not None)
+        actionable = bool(can_command and review and review.kind in ("spelling", "removal", "join", "chapter")
+                          and review.status != "stale" and review.start is not None)
+        self.accept.setEnabled(actionable)
+        self.reject.setEnabled(actionable)
+        self.accept.setText("Accept")
+        self.reject.setText("Reject")
+        self.boundary_controls.setVisible(bool(review and review.kind == "boundary"))
+        self.continue_paragraph.setEnabled(False)
+        self.separate_paragraphs.setEnabled(False)
+        if review and review.kind == "boundary" and self.book is not None:
+            try:
+                left, right = boundary_pages(review)
+                start, end = paragraph_boundary_range(self.book, review)
+                text = self.book.text
+                context = f"Pages {left}-{right}: {text[max(0, start - 70):start]} | {text[end:end + 70]}"
+                reason = dict(review.details).get("reason")
+                if reason:
+                    context += f"\n{reason}"
+                join = boundary_word_join(self.book, review)
+                if join is not None and join.status != "rejected":
+                    if join.status == "stale" or join.start is None or join.end is None:
+                        raise ValueError("The word join changed or is unmapped; review this boundary manually.")
+                    context += ("\nThe word is joined. Choose Keep split before changing paragraphs."
+                                if join.status == "accepted" else
+                                "\nResolve the word join first: join the word or keep it split.")
+                    self.accept.setText("Join word")
+                    self.reject.setText("Keep split")
+                    self.accept.setEnabled(can_command)
+                    self.reject.setEnabled(can_command)
+                else:
+                    self.continue_paragraph.setEnabled(can_command)
+                    self.separate_paragraphs.setEnabled(can_command)
+                self.boundary_status.setText(context)
+            except ValueError as exc:
+                self.boundary_status.setText(str(exc))
+        self.correction.setEnabled(bool(spelling and review and review.status in ("pending", "rejected")))
+        self.mark_correct.setEnabled(bool(spelling and review and review.status == "pending"))
+        self.literal.setEnabled(bool(can_command and review and review.kind == "unsupported"
+                                     and review.status == "pending"))
+
+    def import_file(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Select a book", str(core.ROOT), "Supported books (*.pdf *.cbz *.zip *.rar *.cbr)"
+        )
+        if filename:
+            self.import_source(Path(filename))
+
+    def import_folder(self) -> None:
+        directory = QFileDialog.getExistingDirectory(self, "Select an image folder", str(core.ROOT))
+        if directory:
+            self.import_source(Path(directory))
+
+    def import_source(self, source: Path) -> None:
+        from PySide6.QtWidgets import QDialog
+
+        try:
+            if self.preflight_class is None or self.file_task_dialog_class is None:
+                from app import FileTaskDialog, Preflight
+                self.preflight_class, self.file_task_dialog_class = Preflight, FileTaskDialog
+            inventory = core.inspect_source(source)
+            dialog = self.preflight_class(inventory, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            name, ok = QInputDialog.getText(self, "Project name", "Project name:",
+                                            text=source.name if source.is_dir() else source.stem)
+            if not ok:
+                return
+            first, last = dialog.first.value(), dialog.last.value()
+            if source.is_file() and source.suffix.casefold() in {".rar", ".cbr"}:
+                project = self.file_task_dialog_class(
+                    lambda: core.create_project(source, inventory, first, last, name, whole_book=True), self,
+                    "Importing RAR / CBR", "Preparing RAR support and copying pages.",
+                ).run_task()
+            else:
+                project = core.create_project(source, inventory, first, last, name, whole_book=True)
+            try:
+                create_project_file(project, PROJECTS)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise ValueError(f"The workspace was created at {project}, but its project file failed: {exc}") from exc
+            self.load_project(project)
+        except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            self.error("Import failed", exc)
+
+    def open_project(self) -> None:
+        try:
+            PROJECTS.mkdir(parents=True, exist_ok=True)
+            filename, _ = QFileDialog.getOpenFileName(
+                self, "Open project", str(PROJECTS), f"ScanConverter projects (*{PROJECT_EXTENSION})"
+            )
+            if filename:
+                self.load_project(read_project_file(Path(filename)))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Could not open project", exc)
+
+    def load_project(self, project: Path) -> None:
+        with core.connect(project) as db:
+            model = db.execute("SELECT value FROM metadata WHERE key = 'book_document_model'").fetchone()
+            name = db.execute("SELECT value FROM metadata WHERE key = 'project_name'").fetchone()
+            if model is None or model["value"] != "1":
+                raise ValueError("This project predates the whole-book editor; migration is not available.")
+            if name is None or not name["value"]:
+                raise ValueError("The project database is incomplete.")
+            core.project_source_path(project, db)
+            initialized = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book_document'"
+            ).fetchone() is not None
+            complete = db.execute("SELECT count(*) FROM pages WHERE status != 'complete'").fetchone()[0] == 0
+            book_revision = load_document(db) if initialized else None
+        self.project = project
+        self.book = None
+        self.projection = None
+        self.unsaved = False
+        self.following = True
+        self.follow_timer.stop()
+        self.scan_number = None
+        self.setWindowTitle(f"ScanConverter - {name['value']}")
+        self.refresh_pages()
+        if book_revision is not None:
+            self.book, self.revision = book_revision
+            self.render()
+        elif complete:
+            self.initialize()
+        else:
+            self.editor.clear()
+            self.status.setText("Complete all selected pages before editing or reviewing the book.")
+        self.update_controls()
+
+    def initialize(self) -> None:
+        if self.project is None or self.worker is not None:
+            return
+        try:
+            self.book, self.revision = initialize_project(self.project)
+            self.render()
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self.status.setText(f"Book initialization unavailable: {exc}")
+        self.update_controls()
+
+    def refresh_pages(self) -> None:
+        if self.project is None:
+            return
+        with core.connect(self.project) as db:
+            rows = db.execute("SELECT number, status, error FROM pages ORDER BY number").fetchall()
+        previous = self.scan_number
+        self.pages.blockSignals(True)
+        self.pages.clear()
+        selected = -1
+        for index, row in enumerate(rows):
+            item = QListWidgetItem(f"{row['number']}: {row['status']}")
+            item.setData(Qt.ItemDataRole.UserRole, row["number"])
+            if row["error"]:
+                item.setToolTip(row["error"])
+            self.pages.addItem(item)
+            if row["number"] == previous:
+                selected = index
+        if rows:
+            self.pages.setCurrentRow(selected if selected >= 0 else 0)
+        self.pages.blockSignals(False)
+        if rows and (previous is None or selected < 0):
+            self.show_scan(rows[0]["number"])
+
+    def start_processing(self) -> None:
+        if self.project is None or self.worker is not None or self.book is not None:
+            return
+        self.worker_error = self.worker_stderr = ""
+        process = QProcess(self)
+        self.worker = process
+        process.setProgram(sys.executable)
+        process.setArguments([str(core.ROOT / "worker.py"), str(self.project)])
+        process.setWorkingDirectory(str(core.ROOT))
+        process.readyReadStandardOutput.connect(self.worker_output)
+        process.readyReadStandardError.connect(self.read_stderr)
+        process.errorOccurred.connect(self.worker_failed)
+        process.finished.connect(self.worker_finished)
+        process.start()
+        self.status.setText("Starting OCR and local LanguageTool...")
+        self.update_controls()
+
+    def worker_output(self) -> None:
+        if self.worker is None:
+            return
+        while self.worker.canReadLine():
+            line = bytes(self.worker.readLine()).decode("utf-8", errors="replace").strip()
+            if not line.startswith("SC_EVENT "):
+                continue
+            try:
+                event = json.loads(line[len("SC_EVENT "):])
+            except json.JSONDecodeError as exc:
+                self.worker_error = f"Invalid worker event: {exc}"
+                self.status.setText(self.worker_error)
+                continue
+            if event.get("event") == "error":
+                self.worker_error = str(event.get("message", "Unknown worker error"))
+            elif event.get("event") == "processing":
+                self.status.setText(f"Processing page {event.get('number')}...")
+            elif event.get("event") == "page":
+                self.refresh_pages()
+
+    def read_stderr(self) -> None:
+        if self.worker is not None:
+            self.worker_stderr = (self.worker_stderr + bytes(self.worker.readAllStandardError()).decode(
+                "utf-8", errors="replace"))[-12000:]
+
+    def worker_failed(self, error: QProcess.ProcessError) -> None:
+        if self.worker is not None and error == QProcess.ProcessError.FailedToStart:
+            message = self.worker.errorString()
+            self.worker = None
+            self.status.setText(f"Processing could not start: {message}")
+            self.update_controls()
+
+    def worker_finished(self, exit_code: int, _: QProcess.ExitStatus) -> None:
+        self.worker_output()
+        self.read_stderr()
+        self.worker = None
+        self.refresh_pages()
+        if exit_code:
+            self.status.setText(f"Processing stopped: {self.worker_error or self.worker_stderr or exit_code}")
+        else:
+            self.initialize()
+        self.update_controls()
+
+    def render(self, selection: tuple[int, int] | None = None) -> None:
+        if self.book is None:
+            return
+        projection = _Projection(self.book)
+        self.projection = None
+        self.typing_style = None
+        self.typing_cursor = None
+        self.rendering = True
+        self.editor.blockSignals(True)
+        try:
+            self.editor.setCurrentCharFormat(QTextCharFormat())
+            self.editor.setPlainText(projection.text)
+            if self.editor.toPlainText() != projection.text:
+                self.editor.setReadOnly(True)
+                raise ValueError("Qt cannot faithfully display this document; editing is unavailable.")
+            offset = 0
+            runs = self.book.runs
+            index = 0
+            while index < len(runs):
+                run = runs[index]
+                start = offset
+                while index < len(runs) and (runs[index].bold, runs[index].italic) == (run.bold, run.italic):
+                    offset += len(runs[index].text)
+                    index += 1
+                if not run.bold and not run.italic:
+                    continue
+                cursor = QTextCursor(self.editor.document())
+                cursor.setPosition(projection.qt[projection.to_display[start]])
+                cursor.setPosition(projection.qt[projection.to_display[offset]], QTextCursor.MoveMode.KeepAnchor)
+                fmt = QTextCharFormat()
+                fmt.setFontWeight(QFont.Weight.Bold if run.bold else QFont.Weight.Normal)
+                fmt.setFontItalic(run.italic)
+                cursor.mergeCharFormat(fmt)
+            for block in self.book.blocks:
+                if block.kind not in ("part", "chapter", "section", "quote") and not block.centered:
+                    continue
+                cursor = QTextCursor(self.editor.document())
+                cursor.setPosition(projection.qt[projection.to_display[block.start]])
+                cursor.setPosition(projection.qt[projection.to_display[block.end]], QTextCursor.MoveMode.KeepAnchor)
+                fmt = QTextBlockFormat()
+                fmt.setHeadingLevel({"part": 1, "chapter": 2, "section": 3}.get(block.kind, 0))
+                fmt.setAlignment(Qt.AlignmentFlag.AlignHCenter if block.centered else Qt.AlignmentFlag.AlignLeft)
+                if block.kind == "quote":
+                    fmt.setLeftMargin(32)
+                    fmt.setRightMargin(32)
+                cursor.mergeBlockFormat(fmt)
+            # Formatting a freshly replaced large document can leave Qt's lazy layout stale.
+            document = self.editor.document()
+            document.markContentsDirty(0, document.characterCount())
+            if selection is not None:
+                anchor, position = selection
+                cursor = QTextCursor(self.editor.document())
+                cursor.setPosition(projection.qt[projection.to_display[min(anchor, len(self.book.text))]])
+                cursor.setPosition(projection.qt[projection.to_display[min(position, len(self.book.text))]],
+                                   QTextCursor.MoveMode.KeepAnchor)
+                self.editor.setTextCursor(cursor)
+            self.projection = projection
+        finally:
+            self.editor.blockSignals(False)
+            self.rendering = False
+            if self.projection is None:
+                self.update_controls()
+        self.unsaved = False
+        self.status.setText(f"Saved. Revision {self.revision}.")
+        self.refresh_book_lists()
+        if self.following:
+            self.follow_timer.start()
+        self.update_controls()
+
+    def selection(self) -> tuple[int, int]:
+        if self.projection is None:
+            raise ValueError("The book is not ready.")
+        cursor = self.editor.textCursor()
+        return self.projection.selection(cursor.selectionStart(), cursor.selectionEnd())
+
+    def text_changed(self) -> None:
+        if self.rendering or self.book is None or self.projection is None:
+            return
+        old, new = self.projection.text, self.editor.toPlainText()
+        if old == new:
+            self.unsaved = False
+            self.update_controls()
+            return
+        prefix, old_end, new_end = _changed_span(old, new)
+        try:
+            start, end = self.projection.selection(self.projection.qt[prefix], self.projection.qt[old_end])
+            bold, italic = self.typing_style or self.style_at(start)
+            changed = replace_text(self.book, start, end, new[prefix:new_end], bold=bold, italic=italic)
+            projected = _Projection(changed)
+            if projected.text != new:
+                raise ValueError("This edit cannot be represented without changing structure.")
+            self.save(changed)
+            self.projection = projected
+            if self.typing_style is not None:
+                self.typing_cursor = projected.qt[new_end]
+            self.unsaved = False
+            self.status.setText(f"Saved. Revision {self.revision}.")
+            self.refresh_book_lists()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.unsaved = True
+            self.status.setText(f"Unsaved text: {exc} Correct it or reload the saved book; the buffer is retained.")
+        self.update_controls()
+
+    def style_at(self, position: int, *, prefer_previous: bool = True) -> tuple[bool, bool]:
+        if self.book is None:
+            return False, False
+        offset = 0
+        for run in self.book.runs:
+            if position < offset + len(run.text) or (prefer_previous and position == offset + len(run.text)):
+                return run.bold, run.italic
+            offset += len(run.text)
+        return False, False
+
+    def save(self, changed: BookText) -> None:
+        if self.project is None or self.book is None:
+            raise ValueError("The book is not ready.")
+        with core.connect(self.project) as db:
+            db.execute("BEGIN IMMEDIATE")
+            revision = save_document(db, self.revision, changed, expected_book=self.book)
+        self.book, self.revision = changed, revision
+
+    def command(self, changed: BookText, selection: tuple[int, int] | None = None) -> None:
+        if self.unsaved:
+            raise ValueError("Resolve or reload the unsaved text first.")
+        self.save(changed)
+        try:
+            self.render(selection)
+        except ValueError as exc:
+            raise ValueError(f"The change was saved, but the book could not be displayed: {exc}") from exc
+
+    def history(self, undo: bool) -> None:
+        if self.project is None or self.book is None or self.unsaved:
+            return
+        try:
+            with core.connect(self.project) as db:
+                db.execute("BEGIN IMMEDIATE")
+                book, revision = move_history(db, self.revision, undo=undo)
+            self.book, self.revision = book, revision
+            self.render()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot undo" if undo else "Cannot redo", exc)
+
+    def reload_saved(self) -> None:
+        if self.project is None or not self.unsaved:
+            return
+        if QMessageBox.question(self, "Discard unsaved text?", "Reload the saved book and discard this buffer?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            with core.connect(self.project) as db:
+                self.book, self.revision = load_document(db)
+            self.render()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot reload book", exc)
+
+    def current_block(self):
+        if self.book is None:
+            raise ValueError("The book is not ready.")
+        start, _ = self.selection()
+        block = next((block for block in self.book.blocks if block.start <= start <= block.end), None)
+        if block is None:
+            raise ValueError("Place the cursor inside a paragraph.")
+        return block
+
+    def toggle_style(self, kind: str) -> None:
+        if self.book is None or self.unsaved:
+            return
+        try:
+            start, end = self.selection()
+            current_bold, current_italic = self.typing_style or self.style_at(
+                start, prefer_previous=start == end
+            )
+            if start == end:
+                self.typing_style = (not current_bold, current_italic) if kind == "bold" \
+                    else (current_bold, not current_italic)
+                self.typing_cursor = self.editor.textCursor().position()
+                fmt = QTextCharFormat()
+                fmt.setFontWeight(QFont.Weight.Bold if self.typing_style[0] else QFont.Weight.Normal)
+                fmt.setFontItalic(self.typing_style[1])
+                self.editor.mergeCurrentCharFormat(fmt)
+                self.status.setText(f"Typing style: {'bold ' if self.typing_style[0] else ''}"
+                                    f"{'italic' if self.typing_style[1] else 'normal'}.")
+                return
+            changed = (set_style(self.book, start, end, bold=not current_bold) if kind == "bold"
+                       else set_style(self.book, start, end, italic=not current_italic))
+            self.command(changed, (start, end))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot change formatting", exc)
+
+    def change_kind(self, kind: str) -> None:
+        if self.book is None or self.unsaved:
+            return
+        try:
+            block = self.current_block()
+            if block.protected and kind in ("part", "chapter", "section"):
+                self.command(classify_protected_heading(self.book, block.id, kind), (block.start, block.start))
+            else:
+                self.command(set_block_kind(self.book, block.id, kind), self.selection())
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot change structure", exc)
+
+    def center_block(self) -> None:
+        if self.book is None or self.unsaved:
+            return
+        try:
+            block = self.current_block()
+            self.command(set_block_alignment(self.book, block.id, centered=not block.centered), self.selection())
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot change alignment", exc)
+
+    def change_scene(self) -> None:
+        if self.book is None or self.unsaved:
+            return
+        try:
+            start, end = self.selection()
+            if start != end:
+                raise ValueError("Place the cursor at the scene break without selecting text.")
+            scene = next((block for block in self.book.blocks if block.kind == "scene_break"
+                          and block.start == start), None)
+            changed = remove_scene_break(self.book, scene.id) if scene else insert_scene_break(self.book, start)
+            self.command(changed, (start, start))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot change scene break", exc)
+
+    def refresh_book_lists(self) -> None:
+        book = self.book
+        if book is None:
+            return
+        self.outline.clear()
+        for block in self.book.blocks:
+            if block.kind in ("part", "chapter", "section"):
+                item = QListWidgetItem(f"{block.kind.title()}: {self.book.text[block.start:block.end]}")
+                item.setData(Qt.ItemDataRole.UserRole, block.start)
+                self.outline.addItem(item)
+        selected = self.issues.currentItem()
+        selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
+        self.issues.blockSignals(True)
+        self.issues.clear()
+        self.pending_issue_rows.clear()
+        approved = {dictionary_key(word) for word in self.book.dictionary}
+        def issue_position(review: Review) -> tuple[bool, int]:
+            position = review.start
+            if review.kind == "boundary":
+                try:
+                    position, _ = paragraph_boundary_range(book, review)
+                except ValueError:
+                    position = None
+            return position is None, position if position is not None else 0
+
+        for review in sorted(book.reviews, key=issue_position):
+            if review.status == "accepted" and review.kind == "unsupported":
+                continue
+            if review.kind == "spelling" and review.status == "pending" \
+                    and dictionary_key(review.original) in approved:
+                continue
+            description = review.original.replace("\n", " ")[:100]
+            reason = ""
+            location = ""
+            mapped = review.start is not None
+            if review.kind == "unsupported":
+                reason = dict(review.details).get("reason", "Unsupported markup")
+                preview = " ".join(review.original.split())
+                pages = sorted({source.page for source in review.sources})
+                if pages:
+                    page_numbers = ", ".join(str(page) for page in pages[:3])
+                    if len(pages) > 3:
+                        page_numbers += f", +{len(pages) - 3}"
+                    location = f"Page{'s' if len(pages) > 1 else ''} {page_numbers}"
+                description = (f"[{location}] " if location else "") + preview[:100]
+                description += ("..." if len(preview) > 100 else "") + f" - {reason}"
+            elif review.replacement is not None:
+                description += f" -> {review.replacement}"
+            if review.kind == "boundary":
+                try:
+                    left, right = boundary_pages(review)
+                    start, end = paragraph_boundary_range(self.book, review)
+                    text = self.book.text
+                    preview = f"{text[max(0, start - 45):start]} | {text[end:end + 45]}"
+                    decision = f" ({review.replacement})" if review.status == "accepted" else ""
+                    description = f"[Pages {left}-{right}]{decision} {' '.join(preview.split())}"
+                    mapped = True
+                except ValueError as exc:
+                    reason = str(exc)
+            suffix = " (unmapped)" if not mapped else ""
+            item = QListWidgetItem(f"[{review.status}] {review.kind}: {description}{suffix}")
+            if review.kind == "boundary":
+                explanation = reason or dict(review.details).get("reason", "")
+                item.setToolTip(review.original + (f"\n{explanation}" if explanation else ""))
+            if review.kind == "unsupported":
+                text = review.original[:1000] + ("..." if len(review.original) > 1000 else "")
+                heading = f"{location} - {reason}" if location else reason
+                item.setToolTip(f"<p>{html.escape(heading)}</p><p>{html.escape(text).replace(chr(10), '<br>')}</p>")
+            item.setData(Qt.ItemDataRole.UserRole, review.id)
+            if review.status == "pending":
+                self.pending_issue_rows.append(self.issues.count())
+            self.issues.addItem(item)
+            if review.id == selected_id:
+                self.issues.setCurrentItem(item)
+        self.issues.blockSignals(False)
+
+    def current_issue(self) -> Review | None:
+        item = self.issues.currentItem()
+        if item is None or self.book is None:
+            return None
+        identifier = item.data(Qt.ItemDataRole.UserRole)
+        return next((review for review in self.book.reviews if review.id == identifier), None)
+
+    def issue_selected(self) -> None:
+        review = self.current_issue()
+        if review:
+            boundary_page = None
+            mapped = review.start is not None and review.end is not None
+            if review.kind == "boundary" and self.book is not None:
+                try:
+                    _, boundary_page = boundary_pages(review)
+                    start, end = paragraph_boundary_range(self.book, review)
+                    self.go_to_range(start, end)
+                    mapped = True
+                except ValueError as exc:
+                    self.status.setText(f"Boundary needs manual review: {exc}")
+            elif review.start is not None and review.end is not None:
+                self.go_to_range(review.start, review.end)
+            self.following = True
+            self.follow_timer.stop()
+            pages = {source.page for source in review.sources}
+            if boundary_page is not None:
+                self.show_scan(boundary_page)
+                if self.scan_number == boundary_page:
+                    self.scan_label.setText(f"Page {boundary_page} (right side of boundary)")
+            elif len(pages) == 1:
+                number = next(iter(pages))
+                self.show_scan(number)
+                if self.scan_number == number:
+                    self.scan_label.setText(f"Page {number}")
+            elif mapped:
+                self.update_follow_scan()
+            else:
+                self.scan_label.setText("No unique source page")
+        self.update_controls()
+
+    def select_next_issue(self) -> None:
+        if self.pending_issue_rows:
+            index = bisect_right(self.pending_issue_rows, self.issues.currentRow())
+            row = self.pending_issue_rows[index % len(self.pending_issue_rows)]
+            if row == self.issues.currentRow():
+                self.issue_selected()
+            else:
+                self.issues.setCurrentRow(row)
+
+    def go_to_outline(self, item: QListWidgetItem) -> None:
+        position = item.data(Qt.ItemDataRole.UserRole)
+        self.go_to_range(position, position)
+
+    def go_to_range(self, start: int, end: int) -> None:
+        if self.projection is None:
+            return
+        cursor = self.editor.textCursor()
+        cursor.setPosition(self.projection.qt[self.projection.to_display[start]])
+        cursor.setPosition(self.projection.qt[self.projection.to_display[end]], QTextCursor.MoveMode.KeepAnchor)
+        self.editor.setTextCursor(cursor)
+        self.editor.ensureCursorVisible()
+
+    def decide(self, decision: str) -> None:
+        review = self.current_issue()
+        if self.book is None or review is None or self.unsaved:
+            return
+        try:
+            boundary = review.kind == "boundary"
+            if boundary:
+                join = boundary_word_join(self.book, review)
+                if join is None:
+                    raise ValueError("Use Continue paragraph or Separate paragraphs for this boundary.")
+                paragraph_boundary_range(self.book, review)
+                review = join
+            commands = {
+                "spelling": set_review_decision, "removal": set_removal_decision,
+                "join": set_join_decision, "chapter": set_chapter_decision,
+            }
+            if review.kind not in commands:
+                raise ValueError("This review type cannot be changed automatically.")
+            selection = self.selection() if decision == "rejected" else None
+            self.command(commands[review.kind](self.book, review.id, decision), selection)
+            if decision == "rejected":
+                self.select_next_issue()
+            elif boundary:
+                self.issue_selected()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot apply review decision", exc)
+
+    def change_paragraph(self, decision: str) -> None:
+        review = self.current_issue()
+        if self.book is None or review is None or self.unsaved:
+            return
+        try:
+            if decision not in ("continue", "separate"):
+                raise ValueError("Invalid paragraph-boundary decision.")
+            changed = set_paragraph_decision(self.book, review.id, decision)
+            start, end = paragraph_boundary_range(changed, next(
+                item for item in changed.reviews if item.id == review.id
+            ))
+            self.command(changed, (start, end))
+            if self.pending_issue_rows:
+                self.select_next_issue()
+            else:
+                self.issue_selected()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot change paragraph boundary", exc)
+
+    def custom_correction(self) -> None:
+        review = self.current_issue()
+        if self.book is None or review is None or self.unsaved:
+            return
+        value, ok = QInputDialog.getText(self, "Custom correction", "Replacement:",
+                                         text=review.original)
+        if ok:
+            try:
+                self.command(set_review_replacement(self.book, review.id, value))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.error("Cannot set correction", exc)
+
+    def mark_word_correct(self) -> None:
+        review = self.current_issue()
+        if self.book is None or review is None or self.unsaved:
+            return
+        try:
+            current_row = self.issues.currentRow()
+            split = bisect_right(self.pending_issue_rows, current_row)
+            rows = self.pending_issue_rows[split:] + self.pending_issue_rows[:split]
+            candidates = [self.issues.item(row).data(Qt.ItemDataRole.UserRole) for row in rows]
+            self.command(set_dictionary(self.book, [*self.book.dictionary, review.original]), self.selection())
+            pending = {self.issues.item(row).data(Qt.ItemDataRole.UserRole): row
+                       for row in self.pending_issue_rows}
+            for identifier in candidates:
+                if identifier in pending:
+                    self.issues.setCurrentRow(pending[identifier])
+                    break
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot add dictionary word", exc)
+
+    def edit_dictionary(self) -> None:
+        if self.book is None or self.unsaved:
+            return
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Project dictionary", "Enter one correct word or name per line.", "\n".join(self.book.dictionary)
+        )
+        if ok:
+            try:
+                self.command(set_dictionary(self.book, text.splitlines()))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.error("Cannot save dictionary", exc)
+
+    def start_recheck(self) -> None:
+        if self.book is None or self.unsaved or self.spelling_worker is not None:
+            return
+        worker = _SpellingThread(self.book, self.revision, self)
+        self.spelling_worker = worker
+        worker.finished.connect(self.finish_recheck)
+        worker.start()
+        self.status.setText("Rechecking the saved book with local LanguageTool...")
+        self.update_controls()
+
+    def finish_recheck(self) -> None:
+        worker = self.spelling_worker
+        if worker is None:
+            return
+        self.spelling_worker = None
+        if worker.result is None:
+            self.status.setText(f"Spelling recheck failed: {worker.error or 'No result was returned.'}")
+        elif self.unsaved or self.revision != worker.revision or self.book != worker.book:
+            self.status.setText("The book changed during spelling recheck; results were discarded.")
+        else:
+            try:
+                old_ids = {review.id for review in worker.book.reviews}
+                new_ids = {review.id for review in worker.result.reviews}
+                self.command(worker.result)
+                self.status.setText(f"Spelling recheck complete; "
+                                    f"{len(new_ids - old_ids)} new findings; "
+                                    f"{len(old_ids - new_ids)} obsolete issues removed.")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.status.setText(f"Spelling recheck could not be saved: {exc}")
+        worker.deleteLater()
+        self.update_controls()
+
+    def keep_literal(self) -> None:
+        review = self.current_issue()
+        if self.book is None or review is None or self.unsaved:
+            return
+        try:
+            self.command(resolve_as_literal(self.book, review.id))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot resolve markup", exc)
+
+    def cursor_changed(self) -> None:
+        if self.rendering or self.book is None or self.projection is None or self.unsaved:
+            return
+        if self.editor.toPlainText() != self.projection.text:
+            return
+        cursor = self.editor.textCursor()
+        if cursor.hasSelection() or cursor.position() != self.typing_cursor:
+            self.typing_style = None
+            self.typing_cursor = None
+        if not self.following:
+            return
+        self.follow_timer.start()
+
+    def update_follow_scan(self) -> None:
+        if not self.following or self.book is None or self.projection is None or self.unsaved:
+            return
+        try:
+            position, _ = self.selection()
+            offset = 0
+            for run in self.book.runs:
+                if offset <= position < offset + len(run.text):
+                    pages = {source.page for source in run.sources}
+                    if len(pages) == 1:
+                        self.show_scan(next(iter(pages)))
+                        self.scan_label.setText(f"Page {self.scan_number}"
+                                                + ("" if run.exact_source else " (approximate source)"))
+                    elif not pages:
+                        markers = [marker for marker in self.book.markers if marker.position <= position]
+                        if markers:
+                            latest = markers[-1].position
+                            matches = [marker for marker in markers if marker.position == latest]
+                            if len(matches) == 1:
+                                self.show_scan(matches[0].page)
+                                self.scan_label.setText(f"Page {self.scan_number} (approximate marker)")
+                                return
+                        self.scan_label.setText("No unique source page")
+                    else:
+                        self.scan_label.setText("No unique source page")
+                    return
+                offset += len(run.text)
+            self.scan_label.setText("No unique source page")
+        except ValueError as exc:
+            self.scan_label.setText(str(exc))
+
+    def page_selected(self, current: QListWidgetItem | None, _: QListWidgetItem | None) -> None:
+        if current is not None:
+            self.following = False
+            self.follow_timer.stop()
+            self.show_scan(current.data(Qt.ItemDataRole.UserRole))
+
+    def show_scan(self, number: int) -> None:
+        if self.project is None:
+            return
+        if number == self.scan_number:
+            return
+        try:
+            with core.connect(self.project) as db:
+                page = db.execute("SELECT entry FROM pages WHERE number = ?", (number,)).fetchone()
+            if page is None:
+                raise ValueError(f"Page {number} is missing.")
+            image = core.page_image(self.project, page["entry"])
+            image.thumbnail((1000, 1600))
+            data = io.BytesIO()
+            image.save(data, format="PNG")
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(data.getvalue()):
+                raise ValueError("Could not display the source image.")
+            self.image.setPixmap(pixmap)
+            self.scan_number = number
+            self.scan_label.setText(f"Page {number}" + ("" if self.following else " (manual)"))
+            self.pages.blockSignals(True)
+            for index in range(self.pages.count()):
+                if self.pages.item(index).data(Qt.ItemDataRole.UserRole) == number:
+                    self.pages.setCurrentRow(index)
+                    break
+            self.pages.blockSignals(False)
+        except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            self.image.setText(f"Could not display source page: {exc}")
+
+    def browse(self, direction: int) -> None:
+        row = self.pages.currentRow() + direction
+        if 0 <= row < self.pages.count():
+            self.following = False
+            self.follow_timer.stop()
+            self.pages.setCurrentRow(row)
+
+    def follow_text(self) -> None:
+        self.following = True
+        self.follow_timer.stop()
+        self.update_follow_scan()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self.spelling_worker is not None:
+            QMessageBox.warning(self, "Spelling recheck running", "Wait for the local spelling recheck to finish.")
+            event.ignore()
+            return
+        if self.unsaved and QMessageBox.question(
+            self, "Discard unsaved text?", "Discard the unsaved editor buffer and close?"
+        ) != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+        if self.worker is not None:
+            if QMessageBox.question(self, "Stop processing?", "Stop OCR? Completed pages are saved.") \
+                    != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            worker = self.worker
+            worker.kill()
+            worker.waitForFinished(5000)
+        event.accept()

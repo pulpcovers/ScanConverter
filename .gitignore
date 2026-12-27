@@ -1,0 +1,27 @@
+﻿# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# External dependencies (download separately; see USER_GUIDE.md)
+models/
+tools/
+
+# Local book data, scans, and generated projects
+workspaces/
+projects/
+test_inputs/
+*.cbz
+*.cbr
+*.zip
+*.rar
+*.pdf
+*.sqlite3
+*.scanproject
+
+# Benchmark outputs and vendored comparison packages
+benchmarks/*/
+benchmarks/*.json
+
+# Temporary test directories
+test-*/
