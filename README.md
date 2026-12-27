@@ -47,6 +47,19 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The GUI and import tests expect a sample scan at
-`test_inputs\galaxy-sample.cbz`. Sample books are not distributed with this
-repository.
+Many tests use a six-page sample built from the public-domain
+[*Galaxy Novel No. 42: The Sex War*](https://archive.org/details/galaxy_novel_number_42_the_sex_war)
+(1960) scan. archive.org only serves this file to signed-in users, so:
+
+1. Sign in to archive.org and download
+   [the PDF](https://archive.org/download/galaxy_novel_number_42_the_sex_war/galaxy_novel_number_42_the_sex_war.pdf).
+2. Save it as `test_inputs\galaxy_novel_number_42_the_sex_war.pdf`.
+3. Build the sample, then run the tests:
+
+```powershell
+.\.venv\Scripts\python.exe tests\make_galaxy_sample.py
+```
+
+The script verifies the PDF's checksum and creates
+`test_inputs\galaxy-sample.cbz` from pages 1–6. The full PDF also works as a
+real-world input for trying the app.

@@ -460,7 +460,11 @@ not reprocessed.
 ```
 
 The GUI integration tests use `test_inputs\galaxy-sample.cbz`, rendered from
-pages 1-6 of the user-supplied PDF stored in the same folder. They use fake OCR
+pages 1-6 of the public-domain
+[Galaxy Novel No. 42 PDF](https://archive.org/download/galaxy_novel_number_42_the_sex_war/galaxy_novel_number_42_the_sex_war.pdf).
+archive.org requires sign-in to download it. Save the PDF in `test_inputs`,
+then run `.\.venv\Scripts\python.exe tests\make_galaxy_sample.py` to verify
+its checksum and create the sample. They use fake OCR
 results to exercise review without loading the model; they do not measure OCR
 quality. Additional tests generate small PDFs, ZIPs, and image folders under
 the project folder and verify import, selected page numbers, review, and
