@@ -662,11 +662,65 @@ def set_paragraph_decision(book: BookText, review_id: str,
     ))
 
 
+def remap_word_join(book: BookText, review: Review) -> Review | None:
+    """Relocate an unmapped or stale word join from its page marker and current text."""
+    if review.kind != "join":
+        return None
+    details = dict(review.details)
+    left, right = details.get("left_fragment"), details.get("right_fragment")
+    try:
+        right_page = int(details.get("right_page", ""))
+    except ValueError:
+        return None
+    marker = next((item for item in book.markers if item.page == right_page), None)
+    if not left or not right or marker is None:
+        return None
+    text = book.text
+    position = marker.position
+
+    def bounded(start: int, end: int) -> bool:
+        return ((start == 0 or not text[start - 1].isalpha())
+                and (end == len(text) or not text[end].isalpha()))
+
+    start, end = position - len(left), position + len(right)
+    if start >= 0 and text[start:end] == left + right and bounded(start, end):
+        return replace(review, status="accepted", start=start, end=end, previous_status=None)
+    for separator in ("\n\n", " ", ""):
+        start = position - len(separator) - 1 - len(left)
+        if start < 0 or text[start:start + len(left)] != left or not bounded(start, end):
+            continue
+        hyphen = text[start + len(left)]
+        if (hyphen in WORD_JOIN_HYPHENS
+                and text[start + len(left) + 1:position] == separator and text[position:end] == right):
+            details.update(hyphen=hyphen, paragraph_separator=separator)
+            status = "rejected" if review.previous_status == "rejected" else "pending"
+            return replace(review, status=status, start=start, end=end, previous_status=None,
+                           details=tuple(details.items()))
+    return None
+
+
+def resolve_boundary_manually(book: BookText, review_id: str) -> BookText:
+    review = next((item for item in book.reviews if item.id == review_id), None)
+    if review is None or review.kind != "boundary":
+        raise ValueError("Select a page-boundary issue.")
+    return replace(book, reviews=tuple(
+        replace(item, status="accepted", replacement="manual", previous_status=None)
+        if item.id == review_id else item for item in book.reviews
+    ))
+
+
 def set_join_decision(book: BookText, review_id: str,
                       decision: Literal["accepted", "rejected"]) -> BookText:
     if decision not in ("accepted", "rejected"):
         raise ValueError("Invalid review decision.")
     review = next((item for item in book.reviews if item.id == review_id), None)
+    if (review is not None and review.kind == "join"
+            and (review.status == "stale" or review.start is None or review.end is None)):
+        remapped = remap_word_join(book, review)
+        if remapped is not None:
+            book = replace(book, reviews=tuple(remapped if item.id == review_id else item
+                                               for item in book.reviews))
+            review = remapped
     if (review is None or review.kind != "join" or review.status == "stale"
             or review.start is None or review.end is None):
         raise ValueError("The word join is unavailable or cannot be mapped safely.")

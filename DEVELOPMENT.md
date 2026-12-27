@@ -1,4 +1,4 @@
-﻿# Developer guide
+# Developer guide
 
 This guide describes the current persistence and editing contracts. Preserve
 these contracts when refactoring; it is not a proposed replacement architecture.

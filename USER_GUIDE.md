@@ -117,7 +117,11 @@ see text from both sides and the right-hand source scan. **Continue paragraph**
 replaces the page-boundary paragraph break with a space; **Separate paragraphs**
 inserts or keeps the paragraph break. If a word join crosses the boundary,
 resolve it first with **Join word** or **Keep split** (A/R). Resolving the join
-also resolves its linked boundary warning. These changes save automatically and
+also resolves its linked boundary warning. If the word was already joined or
+split by hand, the app relocates it from the page boundary so these buttons
+still work. When there is no applicable word join, or the text changed too much
+to identify it, **Mark resolved** marks the boundary reviewed without changing
+the text. These changes save automatically and
 support Undo/Redo after reopening. Headings, protected markup, ambiguous source
 locations, and stale boundaries are blocked with an explanation rather than
 changed automatically. Warnings without an identifiable page pair still require

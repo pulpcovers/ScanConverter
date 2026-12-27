@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 import core
 from book_document import (
     BookText, Review, boundary_pages, boundary_word_join, insert_scene_break, load_document, move_history,
-    paragraph_boundary_range, remove_scene_break, replace_text,
+    paragraph_boundary_range, remap_word_join, remove_scene_break, replace_text, resolve_boundary_manually,
     resolve_as_literal, save_document, set_block_alignment, set_block_kind, set_chapter_decision,
     set_dictionary, set_join_decision, set_paragraph_decision, set_removal_decision,
     set_review_decision, set_review_replacement, set_style,
@@ -343,6 +343,9 @@ class WholeBookWindow(QMainWindow):
                         and review.status != "stale" and review.start is not None)
         actionable = bool(can_command and review and review.kind in ("spelling", "removal", "join", "chapter")
                           and review.status != "stale" and review.start is not None)
+        if (can_command and review and review.kind == "join" and not actionable
+                and self.book is not None and remap_word_join(self.book, review) is not None):
+            actionable = True
         self.accept.setEnabled(actionable)
         self.reject.setEnabled(actionable)
         self.accept.setText("Accept")
@@ -351,28 +354,39 @@ class WholeBookWindow(QMainWindow):
         self.continue_paragraph.setEnabled(False)
         self.separate_paragraphs.setEnabled(False)
         if review and review.kind == "boundary" and self.book is not None:
+            # Without an applicable join, Accept keeps the current text and marks the boundary reviewed.
+            if review.status == "pending":
+                self.accept.setText("Mark resolved")
+                self.accept.setEnabled(can_command)
             try:
                 left, right = boundary_pages(review)
-                start, end = paragraph_boundary_range(self.book, review)
-                text = self.book.text
-                context = f"Pages {left}-{right}: {text[max(0, start - 70):start]} | {text[end:end + 70]}"
-                reason = dict(review.details).get("reason")
-                if reason:
-                    context += f"\n{reason}"
                 join = boundary_word_join(self.book, review)
+                if join is not None and (join.status == "stale" or join.start is None or join.end is None):
+                    join = remap_word_join(self.book, join)
+                    if join is None:
+                        raise ValueError("The split word changed and can no longer be located. Check the "
+                                         "text, then choose Mark resolved.")
                 if join is not None and join.status != "rejected":
-                    if join.status == "stale" or join.start is None or join.end is None:
-                        raise ValueError("The word join changed or is unmapped; review this boundary manually.")
-                    context += ("\nThe word is joined. Choose Keep split before changing paragraphs."
+                    start, end = join.start, join.end
+                    text = self.book.text
+                    context = (f"Pages {left}-{right}: {text[max(0, start - 60):start]}"
+                               f"[{text[start:end]}]{text[end:end + 60]}")
+                    context += ("\nThe word is joined. Choose Join word to confirm it, or Keep split."
                                 if join.status == "accepted" else
-                                "\nResolve the word join first: join the word or keep it split.")
+                                "\nJoin the word across the page break, or keep it split.")
                     self.accept.setText("Join word")
                     self.reject.setText("Keep split")
                     self.accept.setEnabled(can_command)
                     self.reject.setEnabled(can_command)
                 else:
+                    start, end = paragraph_boundary_range(self.book, review)
+                    text = self.book.text
+                    context = f"Pages {left}-{right}: {text[max(0, start - 70):start]} | {text[end:end + 70]}"
                     self.continue_paragraph.setEnabled(can_command)
                     self.separate_paragraphs.setEnabled(can_command)
+                reason = dict(review.details).get("reason")
+                if reason:
+                    context += f"\n{reason}"
                 self.boundary_status.setText(context)
             except ValueError as exc:
                 self.boundary_status.setText(str(exc))
@@ -934,9 +948,15 @@ class WholeBookWindow(QMainWindow):
             boundary = review.kind == "boundary"
             if boundary:
                 join = boundary_word_join(self.book, review)
-                if join is None:
-                    raise ValueError("Use Continue paragraph or Separate paragraphs for this boundary.")
-                paragraph_boundary_range(self.book, review)
+                active = join
+                if join is not None and (join.status == "stale" or join.start is None or join.end is None):
+                    active = remap_word_join(self.book, join)
+                if active is None or active.status == "rejected":
+                    if decision != "accepted":
+                        raise ValueError("Use Continue paragraph or Separate paragraphs for this boundary.")
+                    self.command(resolve_boundary_manually(self.book, review.id))
+                    self.select_next_issue()
+                    return
                 review = join
             commands = {
                 "spelling": set_review_decision, "removal": set_removal_decision,

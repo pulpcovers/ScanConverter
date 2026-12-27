@@ -557,6 +557,60 @@ class WholeBookWindowTests(unittest.TestCase):
         self.assertEqual(window.book.text, "The rain-\n\nbow fell.")
         self.assertTrue(window.continue_paragraph.isEnabled(), window.boundary_status.text())
 
+    def test_boundary_with_manually_joined_word_can_be_accepted_or_split(self):
+        self.complete("The rain-", "bow fell.")
+        with core.connect(self.project) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'pending', 'pending')")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        start = window.book.text.index("-")
+        window.command(replace_text(window.book, start, start + 3, ""))
+        self.assertEqual(window.book.text, "The rainbow fell.")
+        join = next(review for review in window.book.reviews if review.kind == "join")
+        self.assertEqual(join.status, "stale")
+        warning = next(review for review in window.book.reviews if review.kind == "boundary")
+        self.select(window, warning.id)
+        self.assertEqual(window.accept.text(), "Join word")
+        self.assertTrue(window.accept.isEnabled())
+        self.assertTrue(window.reject.isEnabled())
+        window.accept.click()
+        self.assertEqual(window.book.text, "The rainbow fell.")
+        self.assertEqual({review.kind: review.status for review in window.book.reviews},
+                         {"join": "accepted", "boundary": "accepted"})
+        self.select(window, join.id)
+        window.reject.click()
+        self.assertEqual(window.book.text, "The rain-\n\nbow fell.")
+        with core.connect(self.project) as db:
+            self.assertEqual(load_document(db)[0], window.book)
+
+    def test_unlocatable_boundary_join_can_be_marked_resolved(self):
+        self.complete("The rain-", "bow fell.")
+        with core.connect(self.project) as db:
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'pending', 'pending')")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        start = window.book.text.index("rain-")
+        window.command(replace_text(window.book, start, start + 9, "storm"))
+        warning = next(review for review in window.book.reviews if review.kind == "boundary")
+        self.select(window, warning.id)
+        self.assertEqual(window.accept.text(), "Mark resolved")
+        self.assertTrue(window.accept.isEnabled())
+        self.assertFalse(window.reject.isEnabled())
+        self.assertIn("can no longer be located", window.boundary_status.text())
+        before = window.book.text
+        window.accept.click()
+        self.assertEqual(window.book.text, before)
+        resolved = next(review for review in window.book.reviews if review.id == warning.id)
+        self.assertEqual((resolved.status, resolved.replacement), ("accepted", "manual"))
+        window.history(True)
+        self.assertEqual(next(r for r in window.book.reviews if r.id == warning.id).status, "pending")
+
+    def select(self, window, identifier):
+        window.issues.setCurrentRow(next(i for i in range(window.issues.count())
+                                         if window.issues.item(i).data(Qt.ItemDataRole.UserRole) == identifier))
+
     def test_external_revision_conflict_keeps_editor_buffer(self):
         self.complete("First page.", "Second page.")
         window = WholeBookWindow()

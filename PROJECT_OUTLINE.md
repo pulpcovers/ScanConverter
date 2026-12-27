@@ -1,4 +1,4 @@
-﻿# ScanConverter Rebuild: Project Outline
+# ScanConverter Rebuild: Project Outline
 
 ## Purpose and status
 
