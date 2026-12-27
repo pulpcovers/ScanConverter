@@ -401,6 +401,41 @@ class WholeBookWindowTests(unittest.TestCase):
         self.assertEqual(saved.dictionary, ("typo", "wrng"))
         self.assertEqual(saved.text, first + "\n\n" + second)
 
+    def test_accept_advances_pending_issues_and_keeps_last_location(self):
+        first, second = "First alpha reviewed.", "Second bravo."
+        self.complete(first, second)
+        with core.connect(self.project) as db:
+            for page, text, word in ((1, first, "alpha"), (2, second, "bravo")):
+                start = text.index(word)
+                db.execute("INSERT INTO suggestions (page_number, start, end, original, replacement) "
+                           "VALUES (?, ?, ?, ?, ?)", (page, start, start + len(word), word, word.upper()))
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        window.next_issue.click()
+        self.assertEqual(window.current_issue().original, "alpha")
+        window.accept.click()
+        self.assertEqual(window.current_issue().original, "bravo")
+        self.assertEqual(window.editor.textCursor().selectedText(), "bravo")
+        self.assertEqual(window.scan_number, 2)
+        position = window.selection()
+        window.accept.click()
+        self.assertEqual(window.book.text, "First ALPHA reviewed.\n\nSecond BRAVO.")
+        self.assertFalse(window.next_issue.isEnabled())
+        self.assertEqual(window.selection(), position)
+
+    def test_saved_commands_keep_cursor_location(self):
+        self.complete("First wrng sentence.", "Second page.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        window.next_issue.click()
+        position = window.selection()
+        self.assertNotEqual(position[0], 0)
+        with patch("whole_book_ui.QInputDialog.getText", return_value=("wrung", True)):
+            window.correction.click()
+        self.assertEqual(window.selection(), position)
+
     def test_failed_rejection_does_not_advance_issue(self):
         self.complete()
         window = WholeBookWindow()

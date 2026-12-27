@@ -685,6 +685,9 @@ class WholeBookWindow(QMainWindow):
     def command(self, changed: BookText, selection: tuple[int, int] | None = None) -> None:
         if self.unsaved:
             raise ValueError("Resolve or reload the unsaved text first.")
+        if selection is None and self.projection is not None:
+            # Redrawing replaces the Qt document; keep the reader's place unless told otherwise.
+            selection = self.selection()
         self.save(changed)
         try:
             self.render(selection)
@@ -941,12 +944,8 @@ class WholeBookWindow(QMainWindow):
             }
             if review.kind not in commands:
                 raise ValueError("This review type cannot be changed automatically.")
-            selection = self.selection() if decision == "rejected" else None
-            self.command(commands[review.kind](self.book, review.id, decision), selection)
-            if decision == "rejected":
-                self.select_next_issue()
-            elif boundary:
-                self.issue_selected()
+            self.command(commands[review.kind](self.book, review.id, decision))
+            self.select_next_issue()
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Cannot apply review decision", exc)
 

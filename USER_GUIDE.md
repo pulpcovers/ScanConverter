@@ -80,7 +80,7 @@ separate terms; PySide6 is offered under LGPL/commercial terms. Then run:
    The issue list follows book position across issue types; items without a
    reliable book location appear at the end. **Next issue** and Space
    (while the issue list has focus) cycle through visible pending items. Use
-   A or R in the issue list to accept or reject. Reject and **Mark word correct**
+   A or R in the issue list to accept or reject. Accept, Reject, and **Mark word correct**
    advance to the next
    visible pending issue, wrapping around; if none remain, it keeps your text
    location. Changes save automatically;
