@@ -4,11 +4,16 @@ This guide describes the current persistence and editing contracts. Preserve
 these contracts when refactoring; it is not a proposed replacement architecture.
 See the [User guide](USER_GUIDE.md) for setup, user workflows, and the test command.
 
-The relevant implementation is in [core.py](core.py) (storage, review, editing,
-and assembly), [app.py](app.py) (desktop workflow and display coordinates),
-[worker.py](worker.py) (sequential OCR), and [book_exports.py](book_exports.py)
-(export). [project_files.py](project_files.py) owns the lightweight project
-files used by the desktop import/open workflow.
+The current interface is in [whole_book_ui.py](whole_book_ui.py), backed by
+[book_document.py](book_document.py), [book_import.py](book_import.py), and
+[book_spellcheck.py](book_spellcheck.py). [core.py](core.py) handles project
+storage and page processing, [worker.py](worker.py) runs OCR, and
+[project_files.py](project_files.py) owns the lightweight project pointers.
+[book_exports.py](book_exports.py) implements document-backed export as well as
+the separate legacy exporter. [publication_metadata.py](publication_metadata.py)
+stores project-level bibliographic metadata and an optional owned cover.
+[epub_export.py](epub_export.py) packages EPUB 3 from a document and metadata
+snapshot.
 
 `app.py` launches `whole_book_ui.py`. New desktop projects opt into the
 source-aware `book_document.py` model and initialize it after all selected OCR
@@ -22,14 +27,20 @@ calls. Original OCR remains unchanged. It carries forward source markers,
 decisions and boundary warnings; suggestions without a verified current
 position remain unmapped. Unsupported or unmappable Markdown is retained in
 protected blocks with review issues instead of being silently flattened. The
-`.ocr-worker.lock` file is a persistent lock target, not a stale
+importer converts supported OCR headings into visual heading levels when no
+accepted chapter classification exists. Visual headings do not imply a
+part/chapter/section or an outline entry. Documents containing them use model
+version 4; older documents and their undo history remain readable. Existing
+saved documents are not automatically re-imported. The `.ocr-worker.lock`
+file is a persistent lock target, not a stale
 lock indicator; the operating system releases the lock when its owner exits.
 
 After initialization, legacy editing, raw-page spelling rechecks, and legacy
 export are blocked to prevent divergent edits. Document commands support
 cross-block edits, formatting, dictionary, and safely mapped spelling, removal,
 join, chapter and paragraph-boundary decisions. Unmapped and stale items remain
-visible but cannot be automatically applied. Boundary warnings with identifiable
+visible; a stale word join may be remapped from the page boundary before a
+decision is applied. Boundary warnings with identifiable
 adjacent pages are located from the current page marker and source-bearing text
 on both sides, including warnings saved before structured page metadata existed.
 Only ordinary unprotected, uncentered paragraphs with a verified separator can
@@ -37,7 +48,8 @@ be continued or separated. Pending/stale word joins must be resolved first;
 accepted joins must be split before inserting a paragraph break. Word-join
 decisions resolve linked "word join needs review" warnings, and rejected joins
 retain their fragment mapping when paragraph separators change. Commands update
-the book document and history, never legacy boundary tables or raw OCR.
+the book document and history, never legacy boundary tables or raw OCR. A
+pending boundary warning may also be marked resolved without changing text.
 Spelling rechecks in `book_spellcheck.py` inspect a saved model snapshot, keep
 existing decisions, and commit only against the original revision.
 `suggest_word_joins` in `book_document.py` also scans the current page boundaries
@@ -47,15 +59,28 @@ without consulting the dictionary or changing text. Existing joins and explicit
 paragraph decisions are preserved. Unsafe hyphenated boundaries receive manual
 review warnings. Join details retain the actual hyphen and separator so
 accept/reject can restore them rather than substituting an ASCII hyphen.
-The editor
-has no document-backed export yet. A deletion's original formatting can be
-restored through undo.
+Document-backed export takes an immutable saved revision, blocks protected
+blocks, and converts locally. DOCX/ODT output is checked against the source
+block text before atomic replacement; Markdown uses HTML for some structure
+and formatting. The legacy export path remains blocked for these projects.
+A deletion's original formatting can be restored through undo.
 
 The Qt view renders only non-default formatting after resetting its defaults.
 Text changes still save immediately in a write transaction. The editor supplies
 its previously loaded document to the save operation, which checks both the
 revision and saved content before using it for history; noncanonical or older
 serialization is validated through the normal decoder.
+
+Publication metadata is independent of document history and can be saved before
+OCR completes. The optional `publication_metadata` table is created on the
+first nonempty save, with versioned JSON, a cover BLOB, and an optimistic
+revision. Metadata and cover changes commit together; concurrent metadata
+edits are rejected without discarding the dialog's inputs. The original
+validated PNG/JPEG bytes are stored in the workspace database. Existing export
+formats other than EPUB do not yet consume these fields. EPUB export checks the
+document and metadata revisions together, uses the entered identifier when
+present, and otherwise creates a project-persistent UUID on the first attempt.
+EPUB output is atomically replaced only after the package is written.
 
 ## Legacy implementation reference
 

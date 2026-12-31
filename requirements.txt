@@ -4,6 +4,7 @@ numpy>=1.26,<3
 pypdfium2>=5,<6
 rarfile==4.5
 markdown-it-py>=3,<5
+langcodes>=3.3,<4
 pypandoc_binary>=1.17,<2
 pyspellchecker>=0.8,<1
 marker-pdf==2.2.1

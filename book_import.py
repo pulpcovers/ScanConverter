@@ -13,7 +13,8 @@ from markdown_it.token import Token
 
 import core
 from book_document import (
-    Block, BookText, PageMarker, Review, SourceSpan, TextRun, _range_parts, create_document, load_document,
+    Block, BlockKind, BookText, PageMarker, Review, SourceSpan, TextRun, VISUAL_HEADINGS, _range_parts,
+    create_document, load_document,
     replace_text, resolve_as_literal, set_block_kind, suggest_word_joins,
 )
 from project_worker_lock import project_worker_lock
@@ -362,7 +363,7 @@ class _Renderer:
             block_pieces = _slice(self.pieces, start, end)
             block_sources = _sources(block_pieces)
             chapter_ids = {piece.chapter for piece in block_pieces if piece.chapter is not None}
-            kind: Literal["paragraph", "chapter", "quote", "scene_break"] = "paragraph"
+            kind: BlockKind = "paragraph"
             try:
                 if token.type == "hr":
                     kind = "scene_break"
@@ -377,8 +378,8 @@ class _Renderer:
                         kind = "quote"
                     elif types == ["heading_open", "inline", "heading_close"] and len(chapter_ids) == 1:
                         kind = "chapter"
-                    elif token.type == "heading_open":
-                        raise _Unsupported(UNCLASSIFIED_HEADING)
+                    elif types == ["heading_open", "inline", "heading_close"]:
+                        kind = VISUAL_HEADINGS[int(token.tag[1:]) - 1]
                     else:
                         raise _Unsupported(f"Unsupported Markdown block: {token.type}.")
                     if len(inline) != 1 or not inline[0].content:
@@ -396,8 +397,11 @@ class _Renderer:
                         valid_wrapper = (re.fullmatch(r" {0,3}>[ \t]?", prefix) is not None
                                          and not suffix.strip())
                     else:
-                        valid_wrapper = (re.fullmatch(r" {0,3}#{1,6}[ \t]+", prefix) is not None
-                                         and re.fullmatch(r"[ \t]*(?:#+[ \t]*)?\n*", suffix) is not None)
+                        atx = (re.fullmatch(r" {0,3}#{1,6}[ \t]+", prefix) is not None
+                               and re.fullmatch(r"[ \t]*(?:#+[ \t]*)?\n*", suffix) is not None)
+                        setext = (re.fullmatch(r" {0,3}", prefix) is not None
+                                  and re.fullmatch(r"[ \t]*\n {0,3}(?:=+|-+)[ \t]*\n*", suffix) is not None)
+                        valid_wrapper = atx or setext
                     if not valid_wrapper:
                         raise _Unsupported("Block markup cannot be mapped safely.")
                     operations = _inline_operations(content, inline[0].children or [], content_start)
@@ -661,7 +665,7 @@ def build_initial_document(db: sqlite3.Connection) -> tuple[BookText, list[str]]
         if block is None and sources and chapter["status"] != "accepted":
             candidates = [
                 item for item in book.blocks
-                if item.kind == "paragraph" and not item.protected
+                if item.kind in ("paragraph", *VISUAL_HEADINGS) and not item.protected
                 and any(source.page == sources[0].page
                         and source.start <= sources[0].start < source.end for source in item.sources)
                 and " ".join(text[item.start:item.end].split()) == " ".join(chapter["title"].split())
@@ -675,6 +679,8 @@ def build_initial_document(db: sqlite3.Connection) -> tuple[BookText, list[str]]
                                   ("origin", chapter["origin"]), ("default_status", chapter["default_status"]),
                                   ("source_block_id", chapter["block_id"] or ""),
                                   ("book_block_id", block.id if block else ""),
+                                  *((("original_block_kind", block.kind),)
+                                    if block and block.kind in VISUAL_HEADINGS else ()),
                               )))
     for join in db.execute("SELECT * FROM page_joins ORDER BY left_page"):
         mapped = _join_range(book, join)

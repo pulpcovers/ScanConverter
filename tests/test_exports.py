@@ -7,6 +7,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,190 @@ from markdown_it import MarkdownIt
 
 import book_exports
 import core
+from book_document import Block, BookText, TextRun
+
+
+class WholeBookExportTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(dir=core.ROOT, prefix="test-document-export-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def book(self):
+        specifications = (
+            ("part", False, (("Part café", False, False),)),
+            ("chapter", True, (("Opening 😀", True, False),)),
+            ("paragraph", False, (("A <tag> & ", False, False), ("bold", True, False),
+                                  (" and ", False, False), ("both", True, True),
+                                  ("\tend\nnext", False, False))),
+            ("quote", True, (("A quiet quote.", False, True),)),
+            ("scene_break", False, ()),
+            ("section", False, (("Section", False, False),)),
+            ("paragraph", False, ()),
+        )
+        runs, blocks = [], []
+        offset = 0
+        for index, (kind, centered, pieces) in enumerate(specifications):
+            if index:
+                runs.append(TextRun("\n\n"))
+                offset += 2
+            start = offset
+            for text, bold, italic in pieces:
+                runs.append(TextRun(text, bold, italic))
+                offset += len(text)
+            blocks.append(Block(str(index), kind, start, offset, centered=centered))
+        return BookText(tuple(runs), (), tuple(blocks))
+
+    def test_markdown_preserves_structure_escapes_text_and_uses_html_for_centering(self):
+        destination = self.root / "book.md"
+        book_exports.export_document(self.book(), self.root, destination, "md")
+        text = destination.read_text(encoding="utf-8")
+        self.assertIn("# Part café", text)
+        self.assertIn('<h2 style="text-align: center; white-space: pre-wrap">'
+                      "<strong>Opening 😀</strong></h2>", text)
+        self.assertIn("A &lt;tag&gt; &amp; <strong>bold</strong>", text)
+        self.assertIn("<strong><em>both</em></strong>&#9;end<br />next", text)
+        self.assertIn('<blockquote><p style="text-align: center;', text)
+        self.assertIn("\n\n---\n\n### Section\n\n<p></p>", text)
+
+    def test_markdown_round_trips_literal_punctuation_and_edge_whitespace(self):
+        class ParagraphText(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.inside = False
+                self.content = ""
+
+            def handle_starttag(self, tag, attrs):
+                if tag == "p":
+                    self.inside = True
+                elif tag == "br" and self.inside:
+                    self.content += "\n"
+
+            def handle_endtag(self, tag):
+                if tag == "p":
+                    self.inside = False
+
+            def handle_data(self, data):
+                if self.inside:
+                    self.content += data
+
+        runs = (TextRun("    "), TextRun(r"*literal* <script> \!", bold=True),
+                TextRun("\tlast\nline  "))
+        book = BookText(runs, (), (Block("p", "paragraph", 0, sum(len(run.text) for run in runs)),))
+        destination = self.root / "literal.md"
+        book_exports.export_document(book, self.root, destination, "md")
+        rendered = MarkdownIt("commonmark", {"html": True}).render(destination.read_text(encoding="utf-8"))
+        self.assertIn("<strong>", rendered)
+        self.assertNotIn("<script>", rendered)
+        parsed = ParagraphText()
+        parsed.feed(rendered)
+        self.assertEqual(parsed.content, book.text)
+
+    def test_real_docx_and_odt_preserve_text_styles_centering_and_empty_blocks(self):
+        book = self.book()
+        for format in ("docx", "odt"):
+            with self.subTest(format=format):
+                destination = self.root / f"book.{format}"
+                book_exports.export_document(book, self.root, destination, format)
+                with zipfile.ZipFile(destination) as archive:
+                    self.assertIsNone(archive.testzip())
+                    if format == "docx":
+                        w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+                        root = ET.fromstring(archive.read("word/document.xml"))
+                        paragraphs = root.findall(f"./{w}body/{w}p")
+                        self.assertEqual(len(paragraphs), len(book.blocks))
+                        self.assertEqual(paragraphs[0].find(f"{w}pPr/{w}pStyle").get(f"{w}val"),
+                                         "Heading1")
+                        self.assertEqual(paragraphs[1].find(f"{w}pPr/{w}pStyle").get(f"{w}val"),
+                                         "Heading2")
+                        for index in (1, 3):
+                            self.assertEqual(paragraphs[index].find(f"{w}pPr/{w}jc").get(f"{w}val"),
+                                             "center")
+                        self.assertIsNotNone(paragraphs[2].find(f".//{w}b"))
+                        self.assertIsNotNone(paragraphs[2].find(f".//{w}i"))
+                        self.assertIsNotNone(paragraphs[2].find(f".//{w}tab"))
+                        self.assertIsNotNone(paragraphs[2].find(f".//{w}br"))
+                        self.assertEqual("".join(paragraphs[2].itertext()),
+                                         "A <tag> & bold and bothendnext")
+                        self.assertEqual("".join(paragraphs[-1].itertext()), "")
+                    else:
+                        self.assertEqual(archive.read("mimetype"), b"application/vnd.oasis.opendocument.text")
+                        office = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+                        text = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+                        style = "{urn:oasis:names:tc:opendocument:xmlns:style:1.0}"
+                        fo = "{urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0}"
+                        root = ET.fromstring(archive.read("content.xml"))
+                        body = root.find(f"./{office}body/{office}text")
+                        paragraphs = [child for child in body if child.tag in (f"{text}p", f"{text}h")]
+                        self.assertEqual(len(paragraphs), len(book.blocks))
+                        self.assertEqual(paragraphs[0].get(f"{text}outline-level"), "1")
+                        self.assertEqual(paragraphs[1].get(f"{text}outline-level"), "2")
+                        styles = {element.get(f"{style}name"): element
+                                  for element in root.find(f"{office}automatic-styles")}
+                        for index in (1, 3):
+                            paragraph_style = styles[paragraphs[index].get(f"{text}style-name")]
+                            self.assertEqual(paragraph_style.find(f"{style}paragraph-properties")
+                                             .get(f"{fo}text-align"), "center")
+                        self.assertIsNotNone(paragraphs[2].find(f".//{text}tab"))
+                        self.assertIsNotNone(paragraphs[2].find(f".//{text}line-break"))
+                        self.assertEqual(book_exports._odt_text(paragraphs[2]),
+                                         "A <tag> & bold and both\tend\nnext")
+                        self.assertEqual("".join(paragraphs[-1].itertext()), "")
+                        styles_xml = archive.read("content.xml") + archive.read("styles.xml")
+                        self.assertIn(b'font-weight="bold"', styles_xml)
+                        self.assertIn(b'font-style="italic"', styles_xml)
+
+    def test_visual_heading_levels_export_to_all_document_formats(self):
+        book = BookText((TextRun("A title"),), (), (Block("heading", "heading6", 0, 7),))
+        for format in ("md", "docx", "odt"):
+            with self.subTest(format=format):
+                destination = self.root / f"heading.{format}"
+                book_exports.export_document(book, self.root, destination, format)
+                if format == "md":
+                    self.assertEqual(destination.read_text(encoding="utf-8"), "###### A title\n")
+                else:
+                    with zipfile.ZipFile(destination) as archive:
+                        if format == "docx":
+                            w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+                            root = ET.fromstring(archive.read("word/document.xml"))
+                            style = root.find(f".//{w}p/{w}pPr/{w}pStyle")
+                            self.assertEqual(style.get(f"{w}val"), "Heading6")
+                        else:
+                            text = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+                            root = ET.fromstring(archive.read("content.xml"))
+                            self.assertEqual(root.find(f".//{text}h").get(f"{text}outline-level"), "6")
+
+    def test_protected_markup_and_conversion_errors_do_not_replace_existing_file(self):
+        destination = self.root / "book.docx"
+        destination.write_bytes(b"previous")
+        book = self.book()
+        protected = BookText(book.runs, book.markers,
+                             (Block("protected", "paragraph", 0, len(book.text), protected=True),))
+        with self.assertRaisesRegex(ValueError, "protected OCR markup"):
+            book_exports.export_document(protected, self.root, destination, "docx")
+        with patch.object(book_exports.pypandoc, "get_pandoc_path", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(ValueError, "missing"):
+                book_exports.export_document(book, self.root, destination, "docx")
+        original = book_exports._pandoc_document
+
+        def altered_document(*args):
+            document = original(*args)
+            document["blocks"][0]["c"][2][0]["c"] = "altered"
+            return document
+
+        with patch.object(book_exports, "_pandoc_document", side_effect=altered_document):
+            with self.assertRaisesRegex(ValueError, "changed the document text"):
+                book_exports.export_document(book, self.root, destination, "docx")
+        self.assertEqual(destination.read_bytes(), b"previous")
+
+    def test_unrepresentable_block_spacing_is_reported_without_replacing_export(self):
+        book = BookText((TextRun("first\nsecond"),), (),
+                        (Block("a", "paragraph", 0, 5), Block("b", "paragraph", 6, 12)))
+        destination = self.root / "book.md"
+        destination.write_text("previous", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unsupported spacing"):
+            book_exports.export_document(book, self.root, destination, "md")
+        self.assertEqual(destination.read_text(encoding="utf-8"), "previous")
 
 
 class Checker:

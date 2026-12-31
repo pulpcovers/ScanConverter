@@ -2,6 +2,7 @@ import io
 import sqlite3
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import closing
 from dataclasses import replace
@@ -11,13 +12,16 @@ from unittest.mock import patch
 from PIL import Image
 
 import core
+import epub_export
 import worker
 from book_document import (
-    SourceSpan, load_document, replace_text, resolve_as_literal, save_document, set_block_kind,
+    Block, BookText, PageMarker, Review, SourceSpan, TextRun, load_document, replace_text,
+    resolve_as_literal, save_document, set_block_kind,
     paragraph_boundary_range, set_chapter_decision, set_join_decision, set_paragraph_decision,
     set_removal_decision, set_review_decision, set_style,
 )
-from book_import import build_initial_document, classify_protected_heading, initialize_project
+from book_import import UNCLASSIFIED_HEADING, build_initial_document, classify_protected_heading, initialize_project
+from publication_metadata import PublicationMetadata
 from project_worker_lock import project_worker_lock
 
 
@@ -45,7 +49,37 @@ def project_db(*texts):
     return db
 
 
+def legacy_heading_book(raw, following=""):
+    source = SourceSpan(1, 0, len(raw))
+    runs = [TextRun(raw, origin="ocr", sources=(source,), exact_source=True)]
+    markers = [PageMarker(1, 0)]
+    blocks = [Block("block-1", "paragraph", 0, len(raw), protected=True, sources=(source,))]
+    if following:
+        runs.extend((TextRun("\n\n"), TextRun(following)))
+        markers.append(PageMarker(2, len(raw) + 2))
+        blocks.append(Block("block-2", "paragraph", len(raw) + 2, len(raw) + 2 + len(following)))
+    issue = Review("unsupported-1", "unsupported", "pending", raw, None, (source,), 0, len(raw),
+                   details=(("reason", UNCLASSIFIED_HEADING),))
+    return BookText(tuple(runs), tuple(markers), tuple(blocks), (issue,))
+
+
 class BookImportTests(unittest.TestCase):
+    def test_unclassified_ocr_headings_preserve_formatting_and_source(self):
+        raw = "# Title\n\n### **The *temple* of Ashkelon**\n\nBody."
+        with closing(project_db(raw)) as db:
+            offset = raw.index("temple")
+            db.execute("INSERT INTO suggestions VALUES (1, 1, ?, ?, 'temple', 'temples', 'pending', 0)",
+                       (offset, offset + 6))
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "Title\n\nThe temple of Ashkelon\n\nBody.")
+            self.assertEqual([block.kind for block in book.blocks], ["heading1", "heading3", "paragraph"])
+            self.assertFalse(any(block.protected for block in book.blocks))
+            temple = next(run for run in book.runs if run.text == "temple")
+            self.assertTrue(temple.bold and temple.italic)
+            self.assertEqual(raw[temple.sources[0].start:temple.sources[0].end], "temple")
+            review = next(item for item in book.reviews if item.id == "suggestion-1")
+            self.assertEqual(book.text[review.start:review.end], "temple")
+
     def test_formats_and_suggestions_keep_verified_source_positions(self):
         raw = "Header\n\nThis *very* wrng &amp; **bold** \\*star\\*."
         with closing(project_db(raw)) as db:
@@ -288,35 +322,77 @@ class BookImportTests(unittest.TestCase):
     def test_line_breaks_scene_breaks_and_unclassified_headings(self):
         with closing(project_db("First line\ncontinues  \nnew line.\n\n---\n\n# Unknown heading")) as db:
             book, _ = build_initial_document(db)
-            self.assertEqual(book.text, "First line continues\nnew line.\n\n\n\n# Unknown heading")
-            self.assertEqual([block.kind for block in book.blocks], ["paragraph", "scene_break", "paragraph"])
-            self.assertTrue(book.blocks[-1].protected)
+            self.assertEqual(book.text, "First line continues\nnew line.\n\n\n\nUnknown heading")
+            self.assertEqual([block.kind for block in book.blocks], ["paragraph", "scene_break", "heading1"])
+            self.assertFalse(book.blocks[-1].protected)
             self.assertTrue(book.blocks[1].sources)
 
     def test_heading_classification_rejects_unsupported_markup_and_invalid_hierarchy(self):
-        with closing(project_db("# `Not supported`")) as db:
-            book, _ = build_initial_document(db)
-            with self.assertRaisesRegex(ValueError, "cannot be converted safely"):
-                classify_protected_heading(book, book.blocks[0].id, "part")
-            self.assertTrue(book.blocks[0].protected)
-        with closing(project_db("# **Section**")) as db:
-            book, _ = build_initial_document(db)
-            with self.assertRaisesRegex(ValueError, "preceding chapter"):
-                classify_protected_heading(book, book.blocks[0].id, "section")
-            self.assertTrue(book.blocks[0].protected)
+        book = legacy_heading_book("# `Not supported`")
+        with self.assertRaisesRegex(ValueError, "cannot be converted safely"):
+            classify_protected_heading(book, book.blocks[0].id, "part")
+        self.assertTrue(book.blocks[0].protected)
+        book = legacy_heading_book("# **Section**")
+        with self.assertRaisesRegex(ValueError, "preceding chapter"):
+            classify_protected_heading(book, book.blocks[0].id, "section")
+        self.assertTrue(book.blocks[0].protected)
 
     def test_heading_classification_preserves_page_markers_and_exact_source(self):
         raw = "# **Part One**"
-        with closing(project_db(raw, "Next page.")) as db:
+        book = legacy_heading_book(raw, "Next page.")
+        changed = classify_protected_heading(book, book.blocks[0].id, "part")
+        self.assertEqual(changed.text, "Part One\n\nNext page.")
+        self.assertEqual(changed.markers[0].position, 0)
+        self.assertEqual(changed.markers[1].position, len("Part One\n\n"))
+        first = changed.runs[0]
+        self.assertTrue(first.bold)
+        self.assertTrue(first.exact_source)
+        self.assertEqual(raw[first.sources[0].start:first.sources[0].end], first.text)
+
+    def test_heading_levels_setext_and_literal_hash(self):
+        raw = "\n\n".join(f"{'#' * n} Level {n}" for n in range(1, 7))
+        raw += "\n\nSetext title\n===\n\nSetext subtitle\n---\n\n\\# literal"
+        with closing(project_db(raw)) as db:
             book, _ = build_initial_document(db)
-            changed = classify_protected_heading(book, book.blocks[0].id, "part")
-            self.assertEqual(changed.text, "Part One\n\nNext page.")
-            self.assertEqual(changed.markers[0].position, 0)
-            self.assertEqual(changed.markers[1].position, len("Part One\n\n"))
-            first = changed.runs[0]
-            self.assertTrue(first.bold)
-            self.assertTrue(first.exact_source)
-            self.assertEqual(raw[first.sources[0].start:first.sources[0].end], first.text)
+            self.assertEqual([block.kind for block in book.blocks],
+                             [f"heading{n}" for n in range(1, 7)] + ["heading1", "heading2", "paragraph"])
+            self.assertEqual(book.text.split("\n\n")[-3:], ["Setext title", "Setext subtitle", "# literal"])
+            self.assertFalse(any(block.protected for block in book.blocks))
+
+    def test_pending_chapter_candidate_can_restore_visual_heading(self):
+        raw = "## CHAPTER ONE\n\nText."
+        with closing(project_db(raw)) as db:
+            db.execute("INSERT INTO chapters VALUES (1, 1, 3, 'CHAPTER ONE', 'marker', "
+                       "'pending', 'pending', 'heading-1')")
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.blocks[0].kind, "heading2")
+            accepted = set_chapter_decision(book, "chapter-1", "accepted")
+            self.assertEqual(accepted.blocks[0].kind, "chapter")
+            rejected = set_chapter_decision(accepted, "chapter-1", "rejected")
+            self.assertEqual(rejected.blocks[0].kind, "heading2")
+
+    def test_unsupported_heading_markup_remains_protected(self):
+        with closing(project_db("## A [link](https://example.test)")) as db:
+            book, _ = build_initial_document(db)
+            self.assertTrue(book.blocks[0].protected)
+            self.assertTrue(any(review.kind == "unsupported" and review.status == "pending"
+                                for review in book.reviews))
+
+    def test_imported_heading_exports_with_formatting_without_creating_navigation(self):
+        raw = "ONE\n\n### **The temple of Ashtaroth in Ashkelon**\n\nBody."
+        with closing(project_db(raw)) as db, tempfile.TemporaryDirectory(dir=core.ROOT) as directory:
+            db.execute("INSERT INTO chapters VALUES (1, 1, 0, 'ONE', 'marker', "
+                       "'accepted', 'accepted', 'heading-1')")
+            book, _ = build_initial_document(db)
+            output = Path(directory) / "book.epub"
+            epub_export.export_epub(book, PublicationMetadata(title="Book", language="en"), "test-id", output)
+            with zipfile.ZipFile(output) as archive:
+                ns = "{http://www.w3.org/1999/xhtml}"
+                document = ET.fromstring(archive.read("EPUB/text/section-0001.xhtml"))
+                heading = document.find(f".//{ns}h3")
+                self.assertEqual(heading.find(f"{ns}strong").text, "The temple of Ashtaroth in Ashkelon")
+                nav = ET.fromstring(archive.read("EPUB/nav.xhtml"))
+                self.assertEqual([link.text for link in nav.findall(f".//{ns}a")], ["ONE"])
 
     def test_existing_spelling_decisions_and_quote_survive_import(self):
         raw = "> A *wrng* word."

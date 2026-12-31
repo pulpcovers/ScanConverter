@@ -12,6 +12,15 @@ from typing import Literal
 from dictionary_utils import dictionary_entries
 
 WORD_JOIN_HYPHENS = "-\u00ad\u2010\u2011\u2012\u2013\u2014"
+BlockKind = Literal["paragraph", "part", "chapter", "section", "quote", "scene_break",
+                    "heading1", "heading2", "heading3", "heading4", "heading5", "heading6"]
+VISUAL_HEADINGS: tuple[BlockKind, ...] = ("heading1", "heading2", "heading3", "heading4", "heading5", "heading6")
+_HEADING_LEVELS = {"part": 1, "chapter": 2, "section": 3,
+                   **{name: index for index, name in enumerate(VISUAL_HEADINGS, 1)}}
+
+
+def heading_level(kind: str) -> int | None:
+    return _HEADING_LEVELS.get(kind)
 
 
 @dataclass(frozen=True)
@@ -62,7 +71,7 @@ class PageMarker:
 @dataclass(frozen=True)
 class Block:
     id: str
-    kind: Literal["paragraph", "part", "chapter", "section", "quote", "scene_break"]
+    kind: BlockKind
     start: int
     end: int
     centered: bool = False
@@ -71,7 +80,7 @@ class Block:
 
     def __post_init__(self) -> None:
         if (not self.id or self.kind not in
-                ("paragraph", "part", "chapter", "section", "quote", "scene_break")
+                ("paragraph", "part", "chapter", "section", "quote", "scene_break", *VISUAL_HEADINGS)
                 or self.start < 0 or self.end < self.start
                 or (self.kind == "scene_break" and self.start != self.end)):
             raise ValueError("Invalid book block.")
@@ -342,7 +351,7 @@ def set_style(book: BookText, start: int, end: int, *,
 
 
 def set_block_kind(book: BookText, block_id: str,
-                   kind: Literal["paragraph", "part", "chapter", "section", "quote", "scene_break"]) -> BookText:
+                   kind: BlockKind) -> BookText:
     selected = next((block for block in book.blocks if block.id == block_id), None)
     if selected is None:
         raise ValueError("The selected block no longer exists.")
@@ -792,13 +801,22 @@ def set_chapter_decision(book: BookText, review_id: str,
         return book
     if review.status == "accepted" and block.kind != "chapter":
         raise ValueError("The chapter's structure has changed.")
-    if review.status != "accepted" and block.kind != "paragraph":
+    if review.status != "accepted" and block.kind not in ("paragraph", *VISUAL_HEADINGS):
         raise ValueError("The chapter candidate is no longer an ordinary paragraph.")
     changed = book
     if decision == "accepted":
         changed = set_block_kind(book, block.id, "chapter")
     elif review.status == "accepted":
-        changed = set_block_kind(book, block.id, "paragraph")
+        original_kind = dict(review.details).get("original_block_kind", "paragraph")
+        restored_kind: BlockKind = "paragraph"
+        if original_kind != "paragraph":
+            for kind in VISUAL_HEADINGS:
+                if kind == original_kind:
+                    restored_kind = kind
+                    break
+            else:
+                raise ValueError("The chapter candidate has an invalid original block kind.")
+        changed = set_block_kind(book, block.id, restored_kind)
     return replace(changed, reviews=tuple(
         replace(item, status=decision, start=block.start, end=block.end, previous_status=None)
         if item.id == review_id else item for item in changed.reviews
@@ -911,15 +929,16 @@ def create_document(db: sqlite3.Connection, book: BookText) -> None:
             change TEXT NOT NULL
         )
     """)
-    db.execute("INSERT INTO book_document VALUES (1, 3, 0, 0, ?)",
-               (json.dumps(_encode(book), ensure_ascii=False),))
+    version = 4 if any(block.kind in VISUAL_HEADINGS for block in book.blocks) else 3
+    db.execute("INSERT INTO book_document VALUES (1, ?, 0, 0, ?)",
+               (version, json.dumps(_encode(book), ensure_ascii=False)))
 
 
 def load_document(db: sqlite3.Connection) -> tuple[BookText, int]:
     row = db.execute("SELECT version, revision, content FROM book_document WHERE id = 1").fetchone()
     if row is None:
         raise ValueError("The book document is missing.")
-    if row[0] not in (1, 2, 3):
+    if row[0] not in (1, 2, 3, 4):
         raise ValueError("Unsupported book document version.")
     return _decode(json.loads(row[2])), row[1]
 
@@ -938,7 +957,7 @@ def save_document(db: sqlite3.Connection, expected_revision: int, book: BookText
         row = db.execute("SELECT version, revision, content FROM book_document WHERE id = 1").fetchone()
         if row is None:
             raise ValueError("The book document is missing.")
-        if row[0] not in (1, 2, 3):
+        if row[0] not in (1, 2, 3, 4):
             raise ValueError("Unsupported book document version.")
         revision = row[1]
         if revision != expected_revision:
@@ -952,19 +971,20 @@ def save_document(db: sqlite3.Connection, expected_revision: int, book: BookText
     after = _encode(book)
     if before == after:
         return revision
-    row = db.execute("SELECT history_cursor FROM book_document WHERE id = 1").fetchone()
+    row = db.execute("SELECT version, history_cursor FROM book_document WHERE id = 1").fetchone()
     if row is None:
         raise ValueError("The book document is missing.")
-    cursor = row[0]
+    version, cursor = row
+    version = max(version, 4 if any(block.kind in VISUAL_HEADINGS for block in book.blocks) else 3)
     patches = {key: _sequence_patch(before[key], after[key])
                for key in ("runs", "markers", "blocks", "reviews", "dictionary")}
     db.execute("DELETE FROM book_document_history WHERE sequence > ?", (cursor,))
     db.execute("INSERT INTO book_document_history (sequence, change) VALUES (?, ?)",
                (cursor + 1, json.dumps(patches, ensure_ascii=False)))
     updated = db.execute(
-        "UPDATE book_document SET version = 3, revision = ?, history_cursor = ?, content = ? "
+        "UPDATE book_document SET version = ?, revision = ?, history_cursor = ?, content = ? "
         "WHERE id = 1 AND revision = ?",
-        (revision + 1, cursor + 1, json.dumps(after, ensure_ascii=False), revision),
+        (version, revision + 1, cursor + 1, json.dumps(after, ensure_ascii=False), revision),
     )
     if updated.rowcount != 1:
         raise ValueError("The book changed while editing.")
@@ -978,10 +998,10 @@ def move_history(db: sqlite3.Connection, expected_revision: int, *, undo: bool) 
     current, revision = load_document(db)
     if revision != expected_revision:
         raise ValueError("The book changed while editing.")
-    row = db.execute("SELECT history_cursor FROM book_document WHERE id = 1").fetchone()
+    row = db.execute("SELECT version, history_cursor FROM book_document WHERE id = 1").fetchone()
     if row is None:
         raise ValueError("The book document is missing.")
-    cursor = row[0]
+    version, cursor = row
     sequence = cursor if undo else cursor + 1
     history = db.execute("SELECT change FROM book_document_history WHERE sequence = ?", (sequence,)).fetchone()
     if history is None:
@@ -999,9 +1019,9 @@ def move_history(db: sqlite3.Connection, expected_revision: int, *, undo: bool) 
              for key in ("runs", "markers", "blocks", "reviews", "dictionary")}
     book = _decode(after)
     updated = db.execute(
-        "UPDATE book_document SET version = 3, revision = ?, history_cursor = ?, content = ? "
+        "UPDATE book_document SET version = ?, revision = ?, history_cursor = ?, content = ? "
         "WHERE id = 1 AND revision = ?",
-        (revision + 1, cursor - 1 if undo else cursor + 1,
+        (max(version, 3), revision + 1, cursor - 1 if undo else cursor + 1,
          json.dumps(after, ensure_ascii=False), revision),
     )
     if updated.rowcount != 1:

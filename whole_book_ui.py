@@ -7,31 +7,38 @@ import sqlite3
 import sys
 import zipfile
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QMimeData, QProcess, QThread, Qt, QTimer
 from PySide6.QtGui import (
     QColor, QCloseEvent, QFont, QKeyEvent, QKeySequence, QPixmap, QShortcut, QTextBlockFormat,
-    QTextCharFormat, QTextCursor,
+    QTextCharFormat, QTextCursor, QTextFormat,
 )
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu,
-    QMessageBox, QPushButton, QScrollArea, QSplitter, QTextEdit, QVBoxLayout, QWidget,
+    QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
 import core
 from book_document import (
-    BookText, Review, boundary_pages, boundary_word_join, insert_scene_break, load_document, move_history,
+    BlockKind, BookText, Review, boundary_pages, boundary_word_join, heading_level, insert_scene_break,
+    load_document, move_history,
     paragraph_boundary_range, remap_word_join, remove_scene_break, replace_text, resolve_boundary_manually,
     resolve_as_literal, save_document, set_block_alignment, set_block_kind, set_chapter_decision,
     set_dictionary, set_join_decision, set_paragraph_decision, set_removal_decision,
     set_review_decision, set_review_replacement, set_style,
 )
 from book_import import classify_protected_heading, initialize_project
+from book_exports import export_document
 from book_spellcheck import recheck_book
 from dictionary_utils import dictionary_key
+from epub_export import export_epub, validate_epub_metadata
 from project_files import PROJECTS, PROJECT_EXTENSION, create_project_file, read_project_file
+from publication_metadata import (
+    PublicationMetadata, generated_epub_identifier, load_metadata, read_cover, save_metadata,
+)
 
 
 class _Projection:
@@ -143,6 +150,124 @@ class _SpellingThread(QThread):
             self.error = str(exc)
 
 
+class BookMetadataDialog(QDialog):
+    def __init__(self, metadata: PublicationMetadata, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Book metadata")
+        self.resize(720, 760)
+        self.cover = metadata.cover
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("All fields are optional while preparing the book."))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        form = QFormLayout(content)
+        self.title_input = QLineEdit(metadata.title)
+        self.authors_input = QPlainTextEdit("\n".join(metadata.authors))
+        self.authors_input.setPlaceholderText("One author per line")
+        self.language_input = QLineEdit(metadata.language)
+        self.language_input.setPlaceholderText("Language tag, e.g. en or en-US")
+        self.publisher_input = QLineEdit(metadata.publisher)
+        self.date_input = QLineEdit(metadata.publication_date)
+        self.date_input.setPlaceholderText("e.g. 1950 or 1950-01-01")
+        self.description_input = QPlainTextEdit(metadata.description)
+        self.rights_input = QPlainTextEdit(metadata.rights)
+        self.identifier_input = QLineEdit(metadata.identifier)
+        self.subjects_input = QPlainTextEdit("\n".join(metadata.subjects))
+        self.subjects_input.setPlaceholderText("One subject or genre per line")
+        for field in (self.authors_input, self.subjects_input):
+            field.setMaximumHeight(65)
+        for field in (self.description_input, self.rights_input):
+            field.setMaximumHeight(85)
+        for label, field in (
+                ("Title", self.title_input), ("Author(s)", self.authors_input),
+                ("Language", self.language_input), ("Publisher", self.publisher_input),
+                ("Publication date", self.date_input), ("Description", self.description_input),
+                ("Rights", self.rights_input), ("Identifier / ISBN", self.identifier_input),
+                ("Subjects or genres", self.subjects_input)):
+            form.addRow(label, field)
+        cover_widget = QWidget()
+        cover_layout = QHBoxLayout(cover_widget)
+        cover_layout.setContentsMargins(0, 0, 0, 0)
+        self.cover_preview = QLabel("No cover")
+        self.cover_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover_preview.setFixedSize(160, 200)
+        cover_layout.addWidget(self.cover_preview)
+        cover_controls = QVBoxLayout()
+        self.cover_status = QLabel()
+        self.cover_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.cover_status.setWordWrap(True)
+        self.choose_cover_button = QPushButton("Choose cover...")
+        self.clear_cover_button = QPushButton("Remove cover")
+        cover_controls.addWidget(self.cover_status)
+        cover_controls.addWidget(self.choose_cover_button)
+        cover_controls.addWidget(self.clear_cover_button)
+        cover_controls.addStretch()
+        cover_layout.addLayout(cover_controls, 1)
+        form.addRow("Cover image", cover_widget)
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.choose_cover_button.clicked.connect(self.choose_cover)
+        self.clear_cover_button.clicked.connect(self.clear_cover)
+        self.refresh_cover()
+
+    def refresh_cover(self) -> None:
+        if self.cover is None:
+            self.cover_preview.clear()
+            self.cover_preview.setText("No cover")
+            self.cover_status.setText("Optional PNG or JPEG image.")
+            self.clear_cover_button.setEnabled(False)
+            return
+        preview = QPixmap()
+        if not preview.loadFromData(self.cover.thumbnail, "PNG"):
+            raise ValueError("The cover preview could not be displayed.")
+        self.cover_preview.setPixmap(preview)
+        self.cover_status.setText(f"{self.cover.name}\n{self.cover.width} x {self.cover.height} "
+                                  f"({self.cover.media_type})")
+        self.clear_cover_button.setEnabled(True)
+
+    def choose_cover(self) -> None:
+        filename, _ = QFileDialog.getOpenFileName(
+            self, "Choose cover image", str(core.ROOT), "PNG or JPEG images (*.png *.jpg *.jpeg)"
+        )
+        if not filename:
+            return
+        try:
+            cover = read_cover(Path(filename))
+            previous = self.cover
+            self.cover = cover
+            try:
+                self.refresh_cover()
+            except ValueError:
+                self.cover = previous
+                self.refresh_cover()
+                raise
+        except (OSError, ValueError) as exc:
+            QMessageBox.critical(self, "Cannot use cover image", str(exc))
+
+    def clear_cover(self) -> None:
+        self.cover = None
+        self.refresh_cover()
+
+    def values(self) -> PublicationMetadata:
+        return PublicationMetadata(
+            title=self.title_input.text().strip(),
+            authors=tuple(line.strip() for line in self.authors_input.toPlainText().splitlines() if line.strip()),
+            language=self.language_input.text().strip(),
+            publisher=self.publisher_input.text().strip(),
+            publication_date=self.date_input.text().strip(),
+            description=self.description_input.toPlainText().strip(),
+            rights=self.rights_input.toPlainText().strip(),
+            identifier=self.identifier_input.text().strip(),
+            subjects=tuple(line.strip() for line in self.subjects_input.toPlainText().splitlines() if line.strip()),
+            cover=self.cover,
+        )
+
+
 class WholeBookWindow(QMainWindow):
     def __init__(self, preflight_class=None, file_task_dialog_class=None) -> None:
         super().__init__()
@@ -181,12 +306,20 @@ class WholeBookWindow(QMainWindow):
         self.import_button.setMenu(menu)
         self.open_button = QPushButton("Open project")
         self.process_button = QPushButton("Process / retry pages")
+        self.metadata_button = QPushButton("Book metadata...")
+        self.export_button = QPushButton("Export")
+        export_menu = QMenu(self.export_button)
+        for label, format in (("Markdown (.md)", "md"), ("Word document (.docx)", "docx"),
+                              ("OpenDocument (.odt)", "odt"), ("EPUB 3 (.epub)", "epub")):
+            export_menu.addAction(label, lambda _checked=False, format=format: self.export_book(format))
+        self.export_button.setMenu(export_menu)
         self.dictionary_button = QPushButton("Project dictionary...")
         self.recheck_button = QPushButton("Recheck spelling")
         self.undo_button = QPushButton("Undo")
         self.redo_button = QPushButton("Redo")
         self.reload_button = QPushButton("Reload saved")
-        for button in (self.import_button, self.open_button, self.process_button, self.dictionary_button,
+        for button in (self.import_button, self.open_button, self.process_button, self.metadata_button,
+                       self.export_button, self.dictionary_button,
                        self.recheck_button,
                        self.undo_button, self.redo_button, self.reload_button):
             toolbar.addWidget(button)
@@ -275,6 +408,7 @@ class WholeBookWindow(QMainWindow):
 
         self.open_button.clicked.connect(self.open_project)
         self.process_button.clicked.connect(self.start_processing)
+        self.metadata_button.clicked.connect(self.edit_metadata)
         self.dictionary_button.clicked.connect(self.edit_dictionary)
         self.recheck_button.clicked.connect(self.start_recheck)
         self.undo_button.clicked.connect(lambda: self.history(True))
@@ -299,10 +433,19 @@ class WholeBookWindow(QMainWindow):
         self.separate_paragraphs.clicked.connect(lambda: self.change_paragraph("separate"))
         self.bold_button.clicked.connect(lambda: self.toggle_style("bold"))
         self.italic_button.clicked.connect(lambda: self.toggle_style("italic"))
-        for button, kind in ((self.part_button, "part"), (self.chapter_button, "chapter"),
-                             (self.section_button, "section"), (self.normal_button, "paragraph"),
-                             (self.quote_button, "quote")):
-            button.clicked.connect(lambda checked=False, kind=kind: self.change_kind(kind))
+        structure_buttons: tuple[tuple[QPushButton, BlockKind], ...] = (
+            (self.part_button, "part"), (self.chapter_button, "chapter"),
+            (self.section_button, "section"), (self.normal_button, "paragraph"),
+            (self.quote_button, "quote"),
+        )
+
+        def structure_action(kind: BlockKind) -> Callable[[bool], None]:
+            def invoke(_checked: bool = False) -> None:
+                self.change_kind(kind)
+            return invoke
+
+        for button, kind in structure_buttons:
+            button.clicked.connect(structure_action(kind))
         self.center_button.clicked.connect(self.center_block)
         self.scene_button.clicked.connect(self.change_scene)
         self.shortcuts = []
@@ -331,8 +474,11 @@ class WholeBookWindow(QMainWindow):
         self.import_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
         self.open_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
         self.process_button.setEnabled(self.project is not None and self.worker is None and self.book is None)
+        self.metadata_button.setEnabled(self.project is not None and self.worker is None
+                                        and self.spelling_worker is None and not self.unsaved)
         self.reload_button.setEnabled(self.unsaved and self.worker is None)
         self.recheck_button.setEnabled(can_command and self.spelling_worker is None)
+        self.export_button.setEnabled(can_command and self.spelling_worker is None)
         self.next_issue.setEnabled(ready and bool(self.pending_issue_rows))
         for button in (self.dictionary_button, self.undo_button, self.redo_button, self.bold_button,
                        self.italic_button, self.part_button, self.chapter_button, self.section_button,
@@ -448,6 +594,127 @@ class WholeBookWindow(QMainWindow):
                 self.load_project(read_project_file(Path(filename)))
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Could not open project", exc)
+
+    def edit_metadata(self) -> None:
+        if (self.project is None or self.worker is not None or self.spelling_worker is not None
+                or self.unsaved):
+            return
+        project = self.project
+        try:
+            with core.connect(project) as db:
+                metadata, revision = load_metadata(db)
+            dialog = BookMetadataDialog(metadata, self)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.error("Cannot open book metadata", exc)
+            return
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            try:
+                if self.project != project:
+                    raise ValueError("The project changed. Copy your changes, then cancel and reopen metadata.")
+                with core.connect(project) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    save_metadata(db, revision, dialog.values())
+                self.status.setText("Book metadata saved.")
+                return
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self.error("Cannot save book metadata", exc)
+
+    def export_book(self, format: str) -> None:
+        if (self.project is None or self.book is None or self.unsaved or self.worker is not None
+                or self.spelling_worker is not None):
+            return
+        try:
+            project = self.project
+            book, revision = self.book, self.revision
+            if any(block.protected for block in book.blocks):
+                raise ValueError("Resolve protected OCR markup before exporting the book.")
+            metadata = None
+            metadata_revision = 0
+            identifier = ""
+            if format == "epub":
+                with core.connect(project) as db:
+                    metadata, metadata_revision = load_metadata(db)
+                validate_epub_metadata(metadata)
+            approved = {dictionary_key(word) for word in book.dictionary}
+            unresolved = sum(
+                review.status in ("pending", "stale")
+                and not (review.kind == "spelling" and review.status == "pending"
+                         and dictionary_key(review.original) in approved)
+                for review in book.reviews
+            )
+            warnings = []
+            if unresolved:
+                warnings.append(f"{unresolved} review issue(s) remain pending or stale.")
+            text = book.text
+            if format == "md" and (
+                    any(run.bold or run.italic for run in book.runs)
+                    or any(block.centered or (block.kind != "scene_break" and (
+                        block.start == block.end or "\n" in text[block.start:block.end]
+                    )) for block in book.blocks)
+            ):
+                warnings.append("Markdown uses HTML for some formatting or structure; "
+                                "readers that disable HTML may not display it correctly.")
+            if warnings and QMessageBox.question(
+                    self, "Export with warnings?", "\n".join(warnings) + "\n\nExport the saved book anyway?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            labels = {"md": "Markdown", "docx": "Word document", "odt": "OpenDocument", "epub": "EPUB 3"}
+            if format not in labels:
+                raise ValueError("Unsupported export format.")
+            with core.connect(project) as db:
+                name = db.execute("SELECT value FROM metadata WHERE key = 'project_name'").fetchone()
+                if name is None or not name["value"]:
+                    raise ValueError("The project database is missing its project name.")
+                basename = core.safe_project_filename(name["value"])
+            directory = project / "exports"
+            directory.mkdir(exist_ok=True)
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Export book", str(directory / f"{basename}.{format}"), f"{labels[format]} (*.{format})"
+            )
+            if not filename:
+                return
+            destination = Path(filename)
+            if destination.suffix.casefold() != "." + format:
+                destination = destination.with_name(destination.name + "." + format)
+                if destination.exists() and QMessageBox.question(
+                        self, "Replace existing file?", f"Replace {destination.name}?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+            with core.connect(project) as db:
+                if format == "epub":
+                    db.execute("BEGIN IMMEDIATE")
+                current, current_revision = load_document(db)
+                if (self.project != project or self.unsaved or self.worker is not None
+                        or self.spelling_worker is not None or self.book != book or self.revision != revision
+                        or current != book or current_revision != revision):
+                    raise ValueError("The book changed during export. Reopen the project and try again.")
+                if format == "epub":
+                    if metadata is None:
+                        raise ValueError("Book metadata is unavailable for EPUB export.")
+                    latest_metadata, latest_revision = load_metadata(db)
+                    if metadata != latest_metadata or metadata_revision != latest_revision:
+                        raise ValueError("The book metadata changed during export. Try again.")
+                    identifier = metadata.identifier or generated_epub_identifier(db)
+            if self.file_task_dialog_class is None:
+                from app import FileTaskDialog
+                self.file_task_dialog_class = FileTaskDialog
+            if format == "epub":
+                if metadata is None:
+                    raise ValueError("Book metadata is unavailable for EPUB export.")
+                task = lambda: export_epub(book, metadata, identifier, destination)
+            else:
+                task = lambda: export_document(book, project, destination, format)
+            self.file_task_dialog_class(
+                task, self,
+                "Exporting book", f"Saving revision {revision} as {format.upper()}...",
+            ).run_task()
+            self.status.setText(f"Exported revision {revision} as {format.upper()}: {destination}")
+        except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
+            self.error("Export failed", exc)
 
     def load_project(self, project: Path) -> None:
         with core.connect(project) as db:
@@ -609,18 +876,31 @@ class WholeBookWindow(QMainWindow):
                 fmt.setFontItalic(run.italic)
                 cursor.mergeCharFormat(fmt)
             for block in self.book.blocks:
-                if block.kind not in ("part", "chapter", "section", "quote") and not block.centered:
+                level = heading_level(block.kind)
+                if not level and block.kind != "quote" and not block.centered:
                     continue
                 cursor = QTextCursor(self.editor.document())
                 cursor.setPosition(projection.qt[projection.to_display[block.start]])
                 cursor.setPosition(projection.qt[projection.to_display[block.end]], QTextCursor.MoveMode.KeepAnchor)
                 fmt = QTextBlockFormat()
-                fmt.setHeadingLevel({"part": 1, "chapter": 2, "section": 3}.get(block.kind, 0))
+                fmt.setHeadingLevel(level or 0)
                 fmt.setAlignment(Qt.AlignmentFlag.AlignHCenter if block.centered else Qt.AlignmentFlag.AlignLeft)
                 if block.kind == "quote":
                     fmt.setLeftMargin(32)
                     fmt.setRightMargin(32)
                 cursor.mergeBlockFormat(fmt)
+                if level:
+                    heading = QTextCharFormat()
+                    heading.setFontWeight(QFont.Weight.Bold)
+                    font = self.editor.font()
+                    scale = (2.0, 1.5, 1.17, 1.0, 0.83, 0.67)[level - 1]
+                    if font.pointSizeF() > 0:
+                        heading.setFontPointSize(font.pointSizeF() * scale)
+                    elif font.pixelSize() > 0:
+                        heading.setProperty(QTextFormat.Property.FontPixelSize, max(1, round(font.pixelSize() * scale)))
+                    else:
+                        raise ValueError("The editor font size cannot be determined.")
+                    cursor.mergeCharFormat(heading)
             # Formatting a freshly replaced large document can leave Qt's lazy layout stale.
             document = self.editor.document()
             document.markContentsDirty(0, document.characterCount())
@@ -661,6 +941,11 @@ class WholeBookWindow(QMainWindow):
         prefix, old_end, new_end = _changed_span(old, new)
         try:
             start, end = self.projection.selection(self.projection.qt[prefix], self.projection.qt[old_end])
+            refresh_heading_layout = (
+                ("\n\n" in old[prefix:old_end] or "\n\n" in new[prefix:new_end])
+                and any(heading_level(block.kind) and block.start <= end and start <= block.end + 2
+                        for block in self.book.blocks)
+            )
             bold, italic = self.typing_style or self.style_at(start)
             changed = replace_text(self.book, start, end, new[prefix:new_end], bold=bold, italic=italic)
             projected = _Projection(changed)
@@ -673,10 +958,20 @@ class WholeBookWindow(QMainWindow):
             self.unsaved = False
             self.status.setText(f"Saved. Revision {self.revision}.")
             self.refresh_book_lists()
+            if refresh_heading_layout:
+                QTimer.singleShot(0, self.refresh_heading_layout)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.unsaved = True
             self.status.setText(f"Unsaved text: {exc} Correct it or reload the saved book; the buffer is retained.")
         self.update_controls()
+
+    def refresh_heading_layout(self) -> None:
+        if self.book is None or self.projection is None or self.unsaved:
+            return
+        try:
+            self.render(self.selection())
+        except ValueError as exc:
+            self.error("Cannot refresh heading formatting", exc)
 
     def style_at(self, position: int, *, prefer_previous: bool = True) -> tuple[bool, bool]:
         if self.book is None:
@@ -755,7 +1050,8 @@ class WholeBookWindow(QMainWindow):
                     else (current_bold, not current_italic)
                 self.typing_cursor = self.editor.textCursor().position()
                 fmt = QTextCharFormat()
-                fmt.setFontWeight(QFont.Weight.Bold if self.typing_style[0] else QFont.Weight.Normal)
+                is_heading = heading_level(self.current_block().kind) is not None
+                fmt.setFontWeight(QFont.Weight.Bold if is_heading or self.typing_style[0] else QFont.Weight.Normal)
                 fmt.setFontItalic(self.typing_style[1])
                 self.editor.mergeCurrentCharFormat(fmt)
                 self.status.setText(f"Typing style: {'bold ' if self.typing_style[0] else ''}"
@@ -767,7 +1063,7 @@ class WholeBookWindow(QMainWindow):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Cannot change formatting", exc)
 
-    def change_kind(self, kind: str) -> None:
+    def change_kind(self, kind: BlockKind) -> None:
         if self.book is None or self.unsaved:
             return
         try:

@@ -322,6 +322,20 @@ class BookTextTests(unittest.TestCase):
             self.assertEqual(move_history(db, 1, undo=True), (book, 2))
             self.assertEqual(db.execute("SELECT version FROM book_document").fetchone()[0], 3)
 
+    def test_visual_heading_version_and_history_survive_reopening(self):
+        book = BookText((TextRun("Title"),), (PageMarker(1, 0),), (Block("p", "paragraph", 0, 5),))
+        heading = set_block_kind(book, "p", "heading4")
+        with closing(sqlite3.connect(":memory:")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            create_document(db, book)
+            self.assertEqual(db.execute("SELECT version FROM book_document").fetchone()[0], 3)
+            self.assertEqual(save_document(db, 0, heading), 1)
+            self.assertEqual(db.execute("SELECT version FROM book_document").fetchone()[0], 4)
+            self.assertEqual(load_document(db), (heading, 1))
+            self.assertEqual(move_history(db, 1, undo=True), (book, 2))
+            self.assertEqual(db.execute("SELECT version FROM book_document").fetchone()[0], 4)
+            self.assertEqual(move_history(db, 2, undo=False), (heading, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

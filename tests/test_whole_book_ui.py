@@ -1,6 +1,8 @@
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+import zipfile
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -8,14 +10,16 @@ from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PIL import Image
 
 import core
 from book_document import Review, load_document, replace_text, save_document
-from whole_book_ui import WholeBookWindow, _changed_span
+from publication_metadata import PublicationMetadata, load_metadata, read_cover, save_metadata
+from whole_book_ui import BookMetadataDialog, WholeBookWindow, _changed_span
 
 
 class ChangedSpanTests(unittest.TestCase):
@@ -58,6 +62,344 @@ class WholeBookWindowTests(unittest.TestCase):
         if end is not None:
             cursor.setPosition(projection.qt[projection.to_display[end]], QTextCursor.MoveMode.KeepAnchor)
         window.editor.setTextCursor(cursor)
+
+    def test_metadata_and_cover_can_be_saved_before_ocr_and_reopened(self):
+        image_path = Path(self.temporary.name) / "cover.png"
+        Image.new("RGB", (40, 60), "red").save(image_path)
+        original_image = image_path.read_bytes()
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        self.assertTrue(window.metadata_button.isEnabled())
+        errors = []
+
+        def enter_details():
+            dialog = self.application.activeModalWidget()
+            try:
+                self.assertIsInstance(dialog, BookMetadataDialog)
+                dialog.title_input.setText("The Test Book")
+                dialog.authors_input.setPlainText("First Author\nSecond Author")
+                dialog.language_input.setText("en-US")
+                dialog.publisher_input.setText("Example Press")
+                dialog.date_input.setText("1950")
+                dialog.description_input.setPlainText("A description.")
+                dialog.rights_input.setPlainText("Public domain")
+                dialog.identifier_input.setText("ISBN-123")
+                dialog.subjects_input.setPlainText("Adventure\nScience fiction")
+                dialog.choose_cover_button.click()
+                self.assertFalse(dialog.cover_preview.pixmap().isNull())
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                dialog.accept()
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(image_path), "")), \
+                patch.object(QMessageBox, "critical") as error:
+            QTimer.singleShot(0, enter_details)
+            window.metadata_button.click()
+        self.assertFalse(errors)
+        error.assert_not_called()
+        with core.connect(self.project) as db:
+            metadata, revision = load_metadata(db)
+            self.assertEqual(revision, 1)
+            self.assertEqual(metadata.title, "The Test Book")
+            self.assertEqual(metadata.authors, ("First Author", "Second Author"))
+            self.assertEqual(metadata.subjects, ("Adventure", "Science fiction"))
+            self.assertEqual(metadata.language, "en-US")
+            self.assertEqual(metadata.publisher, "Example Press")
+            self.assertEqual(metadata.publication_date, "1950")
+            self.assertEqual(metadata.description, "A description.")
+            self.assertEqual(metadata.rights, "Public domain")
+            self.assertEqual(metadata.identifier, "ISBN-123")
+            self.assertEqual(metadata.cover.data, original_image)
+            self.assertIsNone(db.execute(
+                "SELECT name FROM sqlite_master WHERE name='book_document'").fetchone())
+        image_path.unlink()
+        window.close()
+        reopened = WholeBookWindow()
+        self.addCleanup(reopened.close)
+        reopened.load_project(self.project)
+
+        def remove_cover(cancel):
+            dialog = self.application.activeModalWidget()
+            try:
+                self.assertEqual(dialog.title_input.text(), "The Test Book")
+                self.assertEqual(dialog.cover.name, "cover.png")
+                self.assertFalse(dialog.cover_preview.pixmap().isNull())
+                dialog.clear_cover_button.click()
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                dialog.reject() if cancel else dialog.accept()
+
+        QTimer.singleShot(0, lambda: remove_cover(True))
+        reopened.metadata_button.click()
+        with core.connect(self.project) as db:
+            self.assertEqual(load_metadata(db), (metadata, 1))
+        QTimer.singleShot(0, lambda: remove_cover(False))
+        reopened.metadata_button.click()
+        with core.connect(self.project) as db:
+            saved, revision = load_metadata(db)
+            self.assertEqual(saved, replace(metadata, cover=None))
+            self.assertEqual(revision, 2)
+        self.assertFalse(errors)
+
+    def test_metadata_conflict_keeps_dialog_changes_available(self):
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        errors, retained = [], []
+
+        def save_conflicting_change():
+            dialog = self.application.activeModalWidget()
+            dialog.title_input.setText("My unsaved title")
+            with core.connect(self.project) as db:
+                db.execute("BEGIN IMMEDIATE")
+                save_metadata(db, 0, PublicationMetadata(title="Another window"))
+            dialog.accept()
+
+        def report_error(title, message):
+            errors.append(str(message))
+
+            def cancel_after_inspection():
+                dialog = self.application.activeModalWidget()
+                retained.append(dialog.title_input.text())
+                dialog.reject()
+
+            QTimer.singleShot(0, cancel_after_inspection)
+
+        with patch.object(window, "error", side_effect=report_error):
+            QTimer.singleShot(0, save_conflicting_change)
+            window.metadata_button.click()
+        self.assertTrue(any("changed in another window" in error for error in errors))
+        self.assertEqual(retained, ["My unsaved title"])
+        with core.connect(self.project) as db:
+            self.assertEqual(load_metadata(db), (PublicationMetadata(title="Another window"), 1))
+
+    def test_invalid_cover_selection_keeps_existing_cover(self):
+        source = Path(self.temporary.name) / "cover.png"
+        Image.new("RGB", (20, 30), "red").save(source)
+        cover = read_cover(source)
+        invalid = Path(self.temporary.name) / "bad.png"
+        invalid.write_bytes(b"not an image")
+        dialog = BookMetadataDialog(PublicationMetadata(cover=cover))
+        self.addCleanup(dialog.close)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(invalid), "")), \
+                patch.object(QMessageBox, "critical") as error:
+            dialog.choose_cover_button.click()
+        error.assert_called_once()
+        self.assertEqual(dialog.values().cover, cover)
+        self.assertFalse(dialog.cover_preview.pixmap().isNull())
+
+    def test_metadata_save_does_not_change_document_undo_history(self):
+        self.complete(first="First page.", second="Second page.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        original = window.book.text
+        self.position(window, len(original))
+        window.editor.insertPlainText(" Edit")
+
+        def save_title():
+            dialog = self.application.activeModalWidget()
+            dialog.title_input.setText("A book")
+            dialog.accept()
+
+        QTimer.singleShot(0, save_title)
+        window.metadata_button.click()
+        window.history(True)
+        self.assertEqual(window.book.text, original)
+        with core.connect(self.project) as db:
+            self.assertEqual(load_metadata(db), (PublicationMetadata(title="A book"), 1))
+
+    def test_export_uses_saved_document_and_warns_about_pending_issues(self):
+        class ImmediateTask:
+            def __init__(self, task, *args):
+                self.task = task
+
+            def run_task(self):
+                return self.task()
+
+        self.complete()
+        window = WholeBookWindow(file_task_dialog_class=ImmediateTask)
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        self.position(window, len(window.book.text))
+        QTest.keyClicks(window.editor, " Edited.")
+        expected = window.book
+        destination = Path(self.temporary.name) / "edited.md"
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No), \
+                patch.object(QFileDialog, "getSaveFileName") as dialog:
+            window.export_book("md")
+            dialog.assert_not_called()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "")), \
+                patch.object(window, "error") as error:
+            window.export_button.menu().actions()[0].trigger()
+        error.assert_not_called()
+        self.assertIn("Edited\\.", destination.read_text(encoding="utf-8"))
+        with core.connect(self.project) as db:
+            self.assertEqual(load_document(db)[0], expected)
+            self.assertNotIn("Edited.", db.execute(
+                "SELECT raw_text FROM pages WHERE number = 2").fetchone()[0])
+
+    def test_export_rejects_document_changed_during_file_dialog(self):
+        self.complete(first="First page.", second="Second page.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        destination = Path(self.temporary.name) / "changed.md"
+
+        def choose_file(*args):
+            with core.connect(self.project) as db:
+                db.execute("BEGIN IMMEDIATE")
+                book, revision = load_document(db)
+                save_document(db, revision, replace_text(book, 0, 0, "Other edit. "))
+            return str(destination), ""
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QFileDialog, "getSaveFileName", side_effect=choose_file), \
+                patch.object(window, "error") as error:
+            window.export_book("md")
+        self.assertFalse(destination.exists())
+        self.assertIn("changed during export", str(error.call_args))
+
+    def test_export_warns_when_markdown_requires_html_and_blocks_protected_text(self):
+        self.complete(first="A *styled* passage.", second="The end.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as warning, \
+                patch.object(QFileDialog, "getSaveFileName") as dialog:
+            window.export_book("md")
+        self.assertIn("readers that disable HTML", str(warning.call_args))
+        dialog.assert_not_called()
+        first = replace(window.book.blocks[0], protected=True)
+        window.book = replace(window.book, blocks=(first, *window.book.blocks[1:]))
+        with patch.object(window, "error") as error, patch.object(QFileDialog, "getSaveFileName") as dialog:
+            window.export_book("docx")
+        self.assertIn("protected OCR markup", str(error.call_args))
+        dialog.assert_not_called()
+
+    def test_epub_export_uses_stable_generated_or_user_identifier(self):
+        class ImmediateTask:
+            def __init__(self, task, *args):
+                self.task = task
+
+            def run_task(self):
+                return self.task()
+
+        self.complete(first="First page.", second="Second page.")
+        initial = PublicationMetadata(title="My Book", authors=("An Author",), language="en")
+        with core.connect(self.project) as db:
+            db.execute("BEGIN IMMEDIATE")
+            save_metadata(db, 0, replace(initial, identifier="isbn:978-1-2345"))
+        window = WholeBookWindow(file_task_dialog_class=ImmediateTask)
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+
+        def export(current_window, filename):
+            destination = Path(self.temporary.name) / filename
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                    patch.object(QFileDialog, "getSaveFileName", return_value=(str(destination), "")), \
+                    patch.object(current_window, "error") as error:
+                current_window.export_button.menu().actions()[3].trigger()
+            error.assert_not_called()
+            with zipfile.ZipFile(destination) as archive:
+                root = ET.fromstring(archive.read("EPUB/package.opf"))
+                identifier = root.find("{http://www.idpf.org/2007/opf}metadata/"
+                                       "{http://purl.org/dc/elements/1.1/}identifier").text
+            return identifier
+
+        self.assertEqual(export(window, "explicit.epub"), "isbn:978-1-2345")
+        with core.connect(self.project) as db:
+            self.assertIsNone(db.execute(
+                "SELECT value FROM metadata WHERE key='epub_generated_identifier'").fetchone())
+            db.execute("BEGIN IMMEDIATE")
+            save_metadata(db, 1, initial)
+        generated = export(window, "first.epub")
+        self.assertRegex(generated, r"^urn:uuid:[0-9a-f-]{36}$")
+        window.close()
+        reopened = WholeBookWindow(file_task_dialog_class=ImmediateTask)
+        self.addCleanup(reopened.close)
+        reopened.load_project(self.project)
+        self.assertEqual(export(reopened, "second.epub"), generated)
+        with core.connect(self.project) as db:
+            metadata, revision = load_metadata(db)
+            self.assertEqual(metadata, initial)
+            db.execute("BEGIN IMMEDIATE")
+            save_metadata(db, revision, replace(metadata, identifier="isbn:978-1-2345"))
+        self.assertEqual(export(reopened, "third.epub"), "isbn:978-1-2345")
+
+    def test_epub_cancel_missing_metadata_and_metadata_conflict_do_not_create_identifier(self):
+        self.complete(first="First page.", second="Second page.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        with patch.object(window, "error") as error, patch.object(QFileDialog, "getSaveFileName") as dialog:
+            window.export_book("epub")
+        self.assertIn("book title", str(error.call_args))
+        dialog.assert_not_called()
+        metadata = PublicationMetadata(title="Test", language="en")
+        with core.connect(self.project) as db:
+            db.execute("BEGIN IMMEDIATE")
+            save_metadata(db, 0, metadata)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QFileDialog, "getSaveFileName", return_value=("", "")):
+            window.export_book("epub")
+        destination = Path(self.temporary.name) / "changed.epub"
+
+        def choose_file(*args):
+            with core.connect(self.project) as db:
+                db.execute("BEGIN IMMEDIATE")
+                save_metadata(db, 1, replace(metadata, title="Changed elsewhere"))
+            return str(destination), ""
+
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                patch.object(QFileDialog, "getSaveFileName", side_effect=choose_file), \
+                patch.object(window, "error") as error:
+            window.export_book("epub")
+        self.assertIn("metadata changed during export", str(error.call_args))
+        self.assertFalse(destination.exists())
+        with core.connect(self.project) as db:
+            self.assertIsNone(db.execute(
+                "SELECT value FROM metadata WHERE key='epub_generated_identifier'").fetchone())
+
+    def test_imported_visual_heading_is_formatted_without_outline_entry(self):
+        self.complete(first="### *Temple*", second="The body.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        self.assertTrue(window.book.text.startswith("Temple"))
+        self.position(window, 0, 1)
+        self.assertEqual(window.editor.textCursor().blockFormat().headingLevel(), 3)
+        heading_format = window.editor.textCursor().charFormat()
+        self.assertGreaterEqual(heading_format.fontWeight(), 700)
+        self.assertGreater(heading_format.fontPointSize(), window.editor.font().pointSizeF())
+        self.assertTrue(heading_format.fontItalic())
+        self.assertEqual(window.outline.count(), 0)
+        self.assertFalse(window.book.runs[0].bold)
+        window.normal_button.click()
+        self.position(window, 0, 1)
+        self.assertLess(window.editor.textCursor().charFormat().fontWeight(), 700)
+        self.assertTrue(window.editor.textCursor().charFormat().fontItalic())
+        self.assertEqual(window.book.blocks[0].kind, "paragraph")
+
+    def test_typing_after_heading_starts_a_normal_paragraph(self):
+        self.complete(first="### Temple", second="The body.")
+        window = WholeBookWindow()
+        self.addCleanup(window.close)
+        window.load_project(self.project)
+        self.position(window, len("Temple"))
+        QTest.keyClick(window.editor, Qt.Key.Key_Return)
+        QTest.keyClicks(window.editor, "New text")
+        self.application.processEvents()
+        offset = window.book.text.index("New text")
+        block = next(b for b in window.book.blocks if b.start <= offset < b.end)
+        self.assertEqual(block.kind, "paragraph")
+        self.assertFalse(window.style_at(offset + 1)[0])
+        self.position(window, offset, offset + 1)
+        self.assertLess(window.editor.textCursor().charFormat().fontWeight(), 700)
 
     def test_rerender_preserves_layout_of_unformatted_paragraphs(self):
         paragraph = "Lorem ipsum dolor sit amet, consectetur adipiscing elit. " * 3
@@ -230,7 +572,8 @@ class WholeBookWindowTests(unittest.TestCase):
         reopened.close()
 
     def test_unsupported_issues_show_flagged_text_and_reason(self):
-        self.complete("# **First heading**\n\n# **Second heading**", "Second page.")
+        self.complete("# [First heading](https://example.test/a)\n\n"
+                      "# [Second heading](https://example.test/b)", "Second page.")
         window = WholeBookWindow()
         window.load_project(self.project)
         issues = [window.issues.item(index) for index in range(window.issues.count())
@@ -239,8 +582,8 @@ class WholeBookWindowTests(unittest.TestCase):
         self.assertIn("First heading", issues[0].text())
         self.assertIn("Second heading", issues[1].text())
         self.assertIn("[Page 1]", issues[0].text())
-        self.assertIn("Heading has no accepted chapter classification.", issues[0].text())
-        self.assertIn("# **First heading**", issues[0].toolTip())
+        self.assertIn("Unsupported Markdown element: link_open.", issues[0].text())
+        self.assertIn("# [First heading](https://example.test/a)", issues[0].toolTip())
         window.next_issue.click()
         self.assertIn("First heading", window.editor.textCursor().selectedText())
         window.close()
@@ -698,7 +1041,7 @@ class WholeBookWindowTests(unittest.TestCase):
         self.assertEqual(cursor.blockFormat().leftMargin(), 0)
         window.close()
 
-    def test_classify_protected_markdown_heading_and_undo(self):
+    def test_classify_visual_markdown_heading_and_undo(self):
         self.complete("# **BOOK ONE: The Book of Kharnos**", "Second page.")
         with core.connect(self.project) as db:
             db.execute("INSERT INTO suggestions (page_number, start, end, original, replacement) "
@@ -706,10 +1049,11 @@ class WholeBookWindowTests(unittest.TestCase):
         window = WholeBookWindow()
         window.load_project(self.project)
         original = window.book
-        self.assertTrue(original.blocks[0].protected)
+        self.assertEqual(original.blocks[0].kind, "heading1")
+        self.assertFalse(original.blocks[0].protected)
         self.position(window, 10)
         with patch.object(window, "error") as error:
-            window.change_kind("part")
+            window.part_button.click()
             error.assert_not_called()
         self.assertEqual(window.book.blocks[0].kind, "part")
         self.assertFalse(window.book.blocks[0].protected)
