@@ -1,8 +1,10 @@
 import unittest
 from dataclasses import replace
 
-from book_document import Block, BookText, PageMarker, Review, SourceSpan, TextRun, set_join_decision
-from book_spellcheck import recheck_book
+from book_document import (
+    Block, BookText, PageMarker, Review, SourceSpan, TextRun, replace_text, set_join_decision, set_removal_decision,
+)
+from book_spellcheck import recheck_book, recheck_issues
 
 
 class Checker:
@@ -12,6 +14,138 @@ class Checker:
 
 
 class SpellcheckTests(unittest.TestCase):
+    def test_issue_recheck_revalidates_mapped_spelling_and_keeps_custom_correction(self):
+        book = BookText((TextRun("wrng"),), (PageMarker(1, 0),), (Block("p", "paragraph", 0, 4),), (
+            Review("spelling", "spelling", "pending", "wrng", "custom", (), 0, 4),
+        ))
+        checked = recheck_issues(book, Checker(), ())
+        self.assertEqual(checked.reviews, book.reviews)
+
+        class NoFindings:
+            def check(self, text):
+                return []
+
+        self.assertEqual(recheck_issues(book, NoFindings(), ()).reviews, ())
+        approved = replace(book, dictionary=("wrng",))
+        self.assertEqual(recheck_issues(approved, NoFindings(), ()).reviews, book.reviews)
+
+    def test_issue_recheck_remaps_chapters_and_replaces_unmapped_spelling(self):
+        book = BookText((
+            TextRun("wrng", origin="ocr", sources=(SourceSpan(1, 0, 4),), exact_source=True),
+            TextRun("\n\n"),
+            TextRun("Heading", origin="ocr", sources=(SourceSpan(1, 6, 13),), exact_source=True),
+            TextRun("\n\n"),
+            TextRun("`code`", origin="ocr", sources=(SourceSpan(1, 15, 21),), exact_source=True),
+        ), (PageMarker(1, 0),), (
+            Block("a", "paragraph", 0, 4, sources=(SourceSpan(1, 0, 4),)),
+            Block("b", "heading1", 6, 13, sources=(SourceSpan(1, 6, 13),)),
+            Block("c", "paragraph", 15, 21, protected=True, sources=(SourceSpan(1, 15, 21),)),
+        ), (
+            Review("old-spelling", "spelling", "stale", "wrng", "wrong", (), None, None, "pending"),
+            Review("decision", "spelling", "stale", "gone", "fixed", (), None, None, "rejected"),
+            Review("chapter-1", "chapter", "pending", "Heading", None, (SourceSpan(1, 6, 7),),
+                   None, None, details=(("page", "1"), ("book_block_id", ""))),
+        ))
+        checked = recheck_issues(book, Checker(), ())
+        chapter = next(review for review in checked.reviews if review.id == "chapter-1")
+        self.assertEqual((chapter.start, chapter.end, dict(chapter.details)["book_block_id"]), (6, 13, "b"))
+        self.assertEqual(dict(chapter.details)["original_block_kind"], "heading1")
+        self.assertFalse(any(review.id == "old-spelling" for review in checked.reviews))
+        spelling = next(review for review in checked.reviews if review.kind == "spelling"
+                        and review.status == "pending")
+        self.assertEqual((spelling.original, spelling.start, spelling.end), ("wrng", 0, 4))
+        self.assertFalse(any(review.id == "decision" for review in checked.reviews))
+        markup = next(review for review in checked.reviews if review.kind == "unsupported")
+        self.assertEqual((markup.original, markup.start, markup.end), ("`code`", 15, 21))
+        self.assertEqual((checked.runs, checked.blocks, checked.markers), (book.runs, book.blocks, book.markers))
+        self.assertEqual(recheck_issues(checked, Checker(), ()), checked)
+
+    def test_issue_recheck_regenerates_only_uniquely_mapped_chapter_evidence(self):
+        text = "Heading\n\nOther"
+        book = BookText((TextRun(text),), (PageMarker(1, 0),), (
+            Block("a", "paragraph", 0, 7, sources=(SourceSpan(1, 0, 7),)),
+            Block("b", "paragraph", 9, 14, sources=(SourceSpan(1, 9, 14),)),
+        ))
+        candidate = Review("chapter-1", "chapter", "pending", "Heading", None, (),
+                           None, None, details=(("page", "1"),))
+        checked = recheck_issues(book, Checker(), (candidate,))
+        self.assertEqual([(r.id, r.start, r.end) for r in checked.reviews], [("chapter-1", 0, 7)])
+        duplicate = replace(book, runs=(TextRun("Heading\n\nHeading"),), blocks=(
+            book.blocks[0], Block("b", "paragraph", 9, 16, sources=(SourceSpan(1, 9, 16),)),
+        ))
+        self.assertEqual(recheck_issues(duplicate, Checker(), (candidate,)).reviews, ())
+
+    def test_issue_recheck_recovers_removal_anchor_without_changing_decision(self):
+        book = BookText((
+            TextRun("before", origin="ocr", sources=(SourceSpan(1, 0, 6),), exact_source=True),
+            TextRun("after", origin="ocr", sources=(SourceSpan(1, 9, 14),), exact_source=True),
+        ), (PageMarker(1, 0),), (Block("p", "paragraph", 0, 11),), (
+            Review("removal", "removal", "stale", "xxx", "", (SourceSpan(1, 6, 9),),
+                   None, None, "accepted"),
+        ))
+        checked = recheck_issues(book, Checker(), ())
+        self.assertEqual((checked.reviews[0].status, checked.reviews[0].start, checked.reviews[0].end),
+                         ("accepted", 6, 6))
+        self.assertEqual(checked.text, book.text)
+
+    def test_issue_recheck_preserves_removed_text_anchor_before_inserted_text(self):
+        book = BookText((
+            TextRun("before", origin="ocr", sources=(SourceSpan(1, 0, 6),), exact_source=True),
+            TextRun("after", origin="ocr", sources=(SourceSpan(1, 9, 14),), exact_source=True),
+        ), (PageMarker(1, 0),), (Block("p", "paragraph", 0, 11),), (
+            Review("removal", "removal", "accepted", "xxx", "", (SourceSpan(1, 6, 9),), 6, 6),
+        ))
+        edited = replace_text(book, 6, 6, "NEW")
+        checked = recheck_issues(edited, Checker(), ())
+        self.assertEqual(checked.reviews, edited.reviews)
+        self.assertEqual(set_removal_decision(checked, "removal", "rejected").text, "beforexxxNEWafter")
+
+    def test_issue_recheck_rediscovers_saved_removal_only_at_a_safe_anchor(self):
+        book = BookText((
+            TextRun("before", origin="ocr", sources=(SourceSpan(1, 0, 6),), exact_source=True),
+            TextRun("after", origin="ocr", sources=(SourceSpan(1, 9, 14),), exact_source=True),
+        ), (PageMarker(1, 0),), (Block("p", "paragraph", 0, 11),))
+        candidate = Review("suggestion-1", "removal", "accepted", "xxx", "", (SourceSpan(1, 6, 9),),
+                           None, None)
+        checked = recheck_issues(book, Checker(), (candidate,))
+        self.assertEqual((checked.reviews[0].status, checked.reviews[0].start), ("accepted", 6))
+        self.assertEqual(recheck_issues(checked, Checker(), (candidate,)), checked)
+        restored = replace(book, runs=(
+            TextRun("beforexxxafter", origin="ocr", sources=(SourceSpan(1, 0, 14),), exact_source=True),
+        ), blocks=(Block("p", "paragraph", 0, 14),))
+        self.assertEqual(recheck_issues(restored, Checker(), (candidate,)).reviews, ())
+
+    def test_issue_recheck_revalidates_joins_and_removes_unmapped_decisions(self):
+        book = self.boundary_book()
+        original = recheck_book(book, Checker())
+        join, = (review for review in original.reviews if review.kind == "join")
+        stale = replace(join, status="stale", start=None, end=None, previous_status="pending")
+        decision = Review("decision", "removal", "stale", "old", "", (), None, None, "accepted")
+        checked = recheck_issues(replace(book, reviews=(stale, decision)), Checker(), ())
+        remapped = next(review for review in checked.reviews if review.id == stale.id)
+        self.assertEqual((remapped.status, remapped.start, remapped.end), ("pending", join.start, join.end))
+        self.assertFalse(any(review.id == decision.id for review in checked.reviews))
+        self.assertEqual(checked.text, book.text)
+
+    def test_issue_recheck_keeps_a_valid_mapped_join_without_a_page_marker(self):
+        book = self.boundary_book()
+        checked = recheck_book(book, Checker())
+        join, = (review for review in checked.reviews if review.kind == "join")
+        without_marker = replace(book, markers=(book.markers[0],), reviews=(join,))
+        self.assertIn(join, recheck_issues(without_marker, Checker(), ()).reviews)
+
+    def test_issue_recheck_only_restores_boundary_decision_matching_current_separator(self):
+        book = self.boundary_book(separator=" ")
+        boundary = Review("boundary", "boundary", "stale", "Pages 1-2: reviewed.", "continue",
+                          (), None, None, "accepted", (("left_page", "1"), ("right_page", "2")))
+        checked = recheck_issues(replace(book, reviews=(boundary,)), Checker(), ())
+        restored = next(review for review in checked.reviews if review.id == boundary.id)
+        self.assertEqual(restored.status, "accepted")
+        self.assertEqual(checked.text[restored.start:restored.end], " ")
+        changed = replace(boundary, replacement="separate")
+        checked = recheck_issues(replace(book, reviews=(changed,)), Checker(), ())
+        self.assertFalse(any(review.id == boundary.id for review in checked.reviews))
+
     def boundary_book(self, hyphen="-", right="bow fell.", separator="\n\n"):
         left = "The rain" + hyphen
         position = len(left) + len(separator)

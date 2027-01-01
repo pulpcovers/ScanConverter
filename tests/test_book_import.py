@@ -6,11 +6,13 @@ import xml.etree.ElementTree as ET
 import zipfile
 from contextlib import closing
 from dataclasses import replace
+from itertools import accumulate
 from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
 
+import book_import
 import core
 import epub_export
 import worker
@@ -20,7 +22,11 @@ from book_document import (
     paragraph_boundary_range, set_chapter_decision, set_join_decision, set_paragraph_decision,
     set_removal_decision, set_review_decision, set_style,
 )
-from book_import import UNCLASSIFIED_HEADING, build_initial_document, classify_protected_heading, initialize_project
+from book_import import (
+    UNCLASSIFIED_HEADING, _assemble, _Piece, _Renderer, _slice, build_initial_document,
+    classify_protected_heading, initialize_project,
+)
+from book_spellcheck import recheck_book
 from publication_metadata import PublicationMetadata
 from project_worker_lock import project_worker_lock
 
@@ -64,6 +70,116 @@ def legacy_heading_book(raw, following=""):
 
 
 class BookImportTests(unittest.TestCase):
+    def test_indexed_slices_preserve_exact_and_corrected_source_spans(self):
+        pieces = [
+            _Piece("abcd", "ocr", (SourceSpan(1, 0, 4),), True),
+            _Piece("", "inserted"),
+            _Piece("XY", "corrected", (SourceSpan(1, 4, 7),)),
+            _Piece("efgh", "ocr", (SourceSpan(2, 10, 14),), True),
+        ]
+        ends = list(accumulate(len(piece.text) for piece in pieces))
+        for start, end in ((0, 0), (0, 4), (2, 8), (4, 6), (6, 10), (9, 20), (10, 10)):
+            with self.subTest(start=start, end=end):
+                self.assertEqual(_slice(pieces, start, end, ends), _slice(pieces, start, end))
+        self.assertEqual(_slice(pieces, 2, 8, ends), [
+            _Piece("cd", "ocr", (SourceSpan(1, 2, 4),), True),
+            _Piece("XY", "corrected", (SourceSpan(1, 4, 7),)),
+            _Piece("ef", "ocr", (SourceSpan(2, 10, 12),), True),
+        ])
+
+    def test_render_uses_bounded_piece_lookups_and_keeps_source_mapping(self):
+        class CountingPieces(list):
+            def __init__(self, values):
+                super().__init__(values)
+                self.reads = 0
+
+            def __iter__(self):
+                for piece in super().__iter__():
+                    self.reads += 1
+                    yield piece
+
+            def __getitem__(self, index):
+                self.reads += 1
+                return super().__getitem__(index)
+
+        count = 800
+        text = "A paragraph.\n\n"
+        pieces = CountingPieces(_Piece(text, "ocr", (SourceSpan(i + 1, 0, len(text)),), True)
+                                for i in range(count))
+        renderer = _Renderer(pieces)
+        runs, blocks, issues = renderer.render()
+        self.assertEqual(len(blocks), count)
+        self.assertFalse(issues)
+        self.assertEqual("".join(run.text for run in runs), "\n\n".join(["A paragraph."] * count))
+        for run in runs:
+            if run.exact_source:
+                self.assertEqual(run.text, text[run.sources[0].start:run.sources[0].end])
+        self.assertLess(pieces.reads, count * 12)
+
+    def test_renderer_maps_formatted_text_across_source_pieces(self):
+        pieces = [
+            _Piece("### **Al", "ocr", (SourceSpan(1, 0, 8),), True),
+            _Piece("", "inserted"),
+            _Piece("pha** and ", "ocr", (SourceSpan(2, 12, 22),), True),
+            _Piece("wrd", "corrected", (SourceSpan(2, 22, 27),)),
+            _Piece(".\n\n", "inserted"),
+            _Piece("Tail", "ocr", (SourceSpan(3, 0, 4),), True),
+        ]
+        renderer = _Renderer(pieces)
+        runs, blocks, issues = renderer.render()
+        self.assertFalse(issues)
+        self.assertEqual("".join(run.text for run in runs), "Alpha and wrd.\n\nTail")
+        self.assertEqual([block.kind for block in blocks], ["heading3", "paragraph"])
+        self.assertEqual([(run.text, run.sources) for run in runs if run.bold], [
+            ("Al", (SourceSpan(1, 6, 8),)), ("pha", (SourceSpan(2, 12, 15),)),
+        ])
+        self.assertEqual(next(run for run in runs if run.text == "wrd").sources, (SourceSpan(2, 22, 27),))
+        self.assertTrue(all(position is not None for position in renderer.positions))
+
+    def test_assembly_trims_fragmented_sources_and_preserves_page_marker(self):
+        first, second = "The rain-  \t", "  bow fell."
+        with closing(project_db(first, second)) as db:
+            db.execute("INSERT INTO suggestions VALUES (1, 1, 9, 12, ?, ?, 'accepted', 0)",
+                       (first[9:12], " \t"))
+            db.execute("INSERT INTO page_joins VALUES (1, 2, 'rain', 'bow', 'accepted', 'accepted')")
+            book, _ = build_initial_document(db)
+            self.assertEqual(book.text, "The rainbow fell.")
+            self.assertEqual(book.markers[1], PageMarker(2, 8, True))
+            self.assertTrue(any(run.text == "The rain" and run.sources == (SourceSpan(1, 0, 8),)
+                                for run in book.runs))
+            self.assertTrue(any(run.text == "bow fell." and run.sources == (SourceSpan(2, 2, 11),)
+                                for run in book.runs))
+
+    def test_assembly_adjusts_markers_when_continuation_trims_empty_page(self):
+        with closing(project_db("Alpha ", "  ", "  beta.")) as db:
+            pages = db.execute("SELECT number, status, raw_text FROM pages ORDER BY number").fetchall()
+            suggestions = {page["number"]: [] for page in pages}
+            with patch.object(core, "resolve_paragraph_boundary", return_value=("continue", [])):
+                pieces, markers, _ = _assemble(db, pages, suggestions)
+            self.assertEqual("".join(piece.text for piece in pieces), "Alpha beta.")
+            self.assertEqual(markers, [PageMarker(1, 0), PageMarker(2, 5, True), PageMarker(3, 6, True)])
+            self.assertEqual(pieces[-1].sources, (SourceSpan(3, 2, 7),))
+
+    def test_page_assembly_does_not_rescan_preceding_pieces(self):
+        count = 150
+        texts = [f"Page {number}." for number in range(count)]
+        with closing(project_db(*texts)) as db:
+            pages = db.execute("SELECT number, status, raw_text FROM pages ORDER BY number").fetchall()
+            suggestions = {page["number"]: [] for page in pages}
+            visits = 0
+            original_text = book_import._text
+
+            def counted_text(pieces):
+                nonlocal visits
+                visits += len(pieces)
+                return original_text(pieces)
+
+            with patch.object(book_import, "_text", side_effect=counted_text):
+                pieces, markers, _ = _assemble(db, pages, suggestions)
+            self.assertEqual(original_text(pieces), "\n\n".join(texts))
+            self.assertEqual(len(markers), count)
+            self.assertLess(visits, count * 6)
+
     def test_unclassified_ocr_headings_preserve_formatting_and_source(self):
         raw = "# Title\n\n### **The *temple* of Ashkelon**\n\nBody."
         with closing(project_db(raw)) as db:
@@ -117,7 +233,7 @@ class BookImportTests(unittest.TestCase):
                 self.assertEqual(restored.text, heading + "Body text.")
                 self.assertEqual(restored.reviews[0].status, "rejected")
                 self.assertTrue(restored.runs[0].exact_source)
-                self.assertEqual(restored.runs[0].sources, (SourceSpan(1, 0, len(heading)),))
+                self.assertEqual(restored.runs[0].sources, (SourceSpan(1, 0, len(heading + "Body text.")),))
                 self.assertEqual(restored.blocks[0].kind, "paragraph")
                 removed_again = set_removal_decision(restored, "suggestion-1", "accepted")
                 self.assertEqual(removed_again.text, book.text)
@@ -438,12 +554,64 @@ class BookImportTests(unittest.TestCase):
 
     def test_unmapped_reference_definitions_and_nested_blocks_are_not_discarded(self):
         for raw in ("[ref]: https://example.test\n\nOrdinary text.",
-                    "> - item\n", "First\r\n\r\nSecond"):
+                    "> - item\n", "First\0\n\nSecond"):
             with self.subTest(raw=raw), closing(project_db(raw)) as db:
                 book, _ = build_initial_document(db)
                 self.assertIn(raw.rstrip("\r\n"), book.text)
                 self.assertTrue(any(block.protected for block in book.blocks))
                 self.assertTrue(any(review.kind == "unsupported" for review in book.reviews))
+
+    def test_unmapped_line_mid_book_protects_only_that_line(self):
+        pages = ("Page one wrng text.", "First paragraph.\n\n[1]: Ibid.\n\nSecond paragraph with *italic*.",
+                 "Para 0.\n\nPara 1 wrng.")
+        with closing(project_db(*pages)) as db:
+            book, _ = build_initial_document(db)
+        self.assertEqual(book.text, "Page one wrng text.\n\nFirst paragraph.\n\n[1]: Ibid.\n\n"
+                                    "Second paragraph with italic.\n\nPara 0.\n\nPara 1 wrng.")
+        protected = [block for block in book.blocks if block.protected]
+        self.assertEqual([book.text[block.start:block.end] for block in protected], ["[1]: Ibid."])
+        self.assertEqual(protected[0].sources, (SourceSpan(2, 18, 28),))
+        issues = [review for review in book.reviews if review.kind == "unsupported"]
+        self.assertEqual([(issue.original, issue.start, issue.end) for issue in issues],
+                         [("[1]: Ibid.", protected[0].start, protected[0].end)])
+        self.assertEqual([(marker.page, book.text[marker.position:marker.position + 5])
+                          for marker in book.markers], [(1, "Page "), (2, "First"), (3, "Para ")])
+        italic = book.text.index("italic")
+        self.assertTrue(any(run.italic and run.text == "italic" for run in book.runs))
+        self.assertEqual(next(block for block in book.blocks if block.start <= italic < block.end).sources,
+                         (SourceSpan(2, 30, 61),))
+        edited = replace_text(book, 0, 4, "PAGE")
+        self.assertTrue(edited.text.startswith("PAGE one"))
+        edited = replace_text(edited, italic, italic + 6, "slanted")
+        self.assertIn("with slanted.", edited.text)
+        with self.assertRaises(ValueError):
+            replace_text(book, protected[0].start, protected[0].start + 1, "(")
+        literal = resolve_as_literal(book, issues[0].id)
+        self.assertEqual(len(literal.blocks), len(book.blocks))
+        self.assertTrue(any(run.italic for run in literal.runs))
+
+        class Checker:
+            def check(self, text):
+                return [(index, index + 4, "wrng", "wrong")
+                        for index in range(len(text)) if text[index:index + 4] == "wrng"]
+
+        found = [review for review in recheck_book(book, Checker()).reviews if review.kind == "spelling"]
+        self.assertEqual(sorted((review.sources for review in found), key=lambda sources: sources[0].page),
+                         [(SourceSpan(1, 9, 13),), (SourceSpan(3, 16, 20),)])
+
+    def test_carriage_return_line_endings_are_parsed_normally(self):
+        with closing(project_db("# Title\r\n\r\nFirst \r\nline *x*\r\rLast\r\n", "Next\r\n")) as db:
+            book, _ = build_initial_document(db)
+        self.assertEqual(book.text, "Title\n\nFirst line x\n\nLast\n\nNext")
+        self.assertFalse(any(block.protected for block in book.blocks))
+        self.assertFalse(any(review.kind == "unsupported" for review in book.reviews))
+        self.assertEqual([block.kind for block in book.blocks], ["heading1", "paragraph", "paragraph", "paragraph"])
+        self.assertEqual([block.sources for block in book.blocks], [
+            (SourceSpan(1, 0, 9),), (SourceSpan(1, 11, 28),), (SourceSpan(1, 29, 35),), (SourceSpan(2, 0, 6),),
+        ])
+        self.assertEqual([(marker.page, marker.position) for marker in book.markers],
+                         [(1, 0), (2, book.text.index("Next"))])
+        self.assertTrue(all(run.text != "\r" and "\r" not in run.text for run in book.runs))
 
     def test_unicode_line_separator_does_not_shift_block_offsets(self):
         with closing(project_db("First\u2028line\n\nSecond")) as db:

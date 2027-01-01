@@ -1,12 +1,16 @@
 """Source-aware text operations for the planned whole-book editor."""
 
+import hashlib
 import json
 import re
 import sqlite3
+import threading
 import unicodedata
 import uuid
 from bisect import bisect_right
 from dataclasses import dataclass, replace
+from functools import cached_property
+from itertools import accumulate
 from typing import Literal
 
 from dictionary_utils import dictionary_entries
@@ -153,9 +157,22 @@ class BookText:
             if review.end is not None and review.end > length:
                 raise ValueError("Review range is outside the book.")
 
-    @property
+    @cached_property
     def text(self) -> str:
         return "".join(run.text for run in self.runs)
+
+    @cached_property
+    def _run_starts(self) -> list[int]:
+        return list(accumulate((len(run.text) for run in self.runs), initial=0))
+
+
+def _run_at(book: BookText, position: int) -> TextRun:
+    """Return the run holding the character at position, as _range_parts(position, position + 1) would."""
+    if position < 0:
+        raise ValueError("Invalid selection.")
+    if position >= len(book.text):
+        raise ValueError("Text position is outside the book.")
+    return book.runs[bisect_right(book._run_starts, position) - 1]
 
 
 def _split_run(run: TextRun, offset: int) -> tuple[TextRun, TextRun]:
@@ -171,6 +188,41 @@ def _split_run(run: TextRun, offset: int) -> tuple[TextRun, TextRun]:
         replace(run, text=run.text[:offset], sources=left_sources),
         replace(run, text=run.text[offset:], sources=right_sources),
     )
+
+
+def _merge_runs(left: TextRun, right: TextRun) -> TextRun | None:
+    """Join two adjacent runs only when no style or provenance would be lost.
+
+    This is the inverse of _split_run: exact OCR runs join only when their
+    source ranges are contiguous on one page, and other runs only when their
+    origin and (approximate) sources are identical, so typed text is never
+    attributed to the scan.
+    """
+    if (left.bold, left.italic, left.origin, left.exact_source) != (
+            right.bold, right.italic, right.origin, right.exact_source):
+        return None
+    if left.exact_source:
+        first, second = left.sources[0], right.sources[0]
+        if first.page != second.page or first.end != second.start:
+            return None
+        return replace(left, text=left.text + right.text,
+                       sources=(SourceSpan(first.page, first.start, second.end),))
+    if left.sources != right.sources:
+        return None
+    return replace(left, text=left.text + right.text)
+
+
+def _join_runs(before: tuple[TextRun, ...], middle: tuple[TextRun, ...],
+               after: tuple[TextRun, ...]) -> tuple[TextRun, ...]:
+    """Concatenate runs, merging compatible neighbours around the edited middle."""
+    joined: list[TextRun] = list(before[-1:])
+    for run in middle + after[:1]:
+        merged = _merge_runs(joined[-1], run) if joined else None
+        if merged is None:
+            joined.append(run)
+        else:
+            joined[-1] = merged
+    return before[:-1] + tuple(joined) + after[1:]
 
 
 def _partition(runs: tuple[TextRun, ...], position: int) -> tuple[tuple[TextRun, ...], tuple[TextRun, ...]]:
@@ -198,13 +250,38 @@ def _range_parts(book: BookText, start: int, end: int) -> tuple[
     return before, selected, after
 
 
+def _joined_paragraph_breaks(book: BookText, start: int, end: int, text: str) -> list[int]:
+    """Return edited positions where the edit joins line breaks into a blank line inside a block."""
+    editable = [block for block in book.blocks if not block.protected and block.kind != "scene_break"]
+    lo = start - 1 if any(block.start < start <= block.end for block in editable) else start
+    tail = 1 if any(block.start <= end < block.end for block in editable) else 0
+    original = book.text
+    window = original[lo:start] + text + original[end:end + tail]
+    inserted_end = start + len(text)
+    positions = []
+    offset = window.find("\n\n")
+    while offset >= 0:
+        position = lo + offset
+        if position < start or position + 2 > inserted_end:
+            positions.append(position)
+        offset = window.find("\n\n", offset + 1)
+    return positions
+
+
 def _edit_blocks(book: BookText, start: int, end: int, text: str) -> tuple[Block, ...]:
     delta = len(text) - (end - start)
     boundaries: list[tuple[int, int]] = []
+    split_separator = False
     for left, right in zip(book.blocks, book.blocks[1:]):
         boundary_start, boundary_end = left.end, right.start
         if start == end and boundary_start < start < boundary_end:
-            raise ValueError("Place the cursor in a paragraph before editing.")
+            if (boundary_end - boundary_start != 2 or not text.startswith("\n")
+                    or not text.endswith("\n")):
+                raise ValueError("Place the cursor in a paragraph before editing.")
+            boundaries.extend(((boundary_start, start + 1),
+                               (start + len(text) - 1, boundary_end + delta)))
+            split_separator = True
+            continue
         if start < boundary_end and boundary_start < end and (
                 left.protected or right.protected or left.kind == "scene_break" or right.kind == "scene_break"):
             raise ValueError("This edit crosses a protected block or scene break.")
@@ -217,13 +294,18 @@ def _edit_blocks(book: BookText, start: int, end: int, text: str) -> tuple[Block
                                  or start == end and block.start <= start <= block.end))
                 or (block.kind == "scene_break" and start <= block.start <= end)):
             raise ValueError("This edit touches protected OCR markup or a scene break.")
-    offset = 0
+    offset = 1 if split_separator else 0
+    search_end = len(text) - 1 if split_separator else len(text)
     while True:
-        offset = text.find("\n\n", offset)
+        offset = text.find("\n\n", offset, search_end)
         if offset < 0:
             break
         boundaries.append((start + offset, start + offset + 2))
         offset += 2
+    # Line breaks joined across the edit edges form a real paragraph break, like typing Enter.
+    for position in _joined_paragraph_breaks(book, start, end, text):
+        if all(position + 2 <= left or right <= position for left, right in boundaries):
+            boundaries.append((position, position + 2))
     boundaries.sort()
     length = len(book.text) + delta
     ranges = []
@@ -277,16 +359,33 @@ def _edit_blocks(book: BookText, start: int, end: int, text: str) -> tuple[Block
     return tuple(result)
 
 
+def _spelling_boundary_attached(text: str, position: int, direction: int) -> bool:
+    def word_character(char: str) -> bool:
+        return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
+
+    adjacent = position if direction > 0 else position - 1
+    if not 0 <= adjacent < len(text):
+        return False
+    char = text[adjacent]
+    if word_character(char):
+        return True
+    following = adjacent + direction
+    return (char in "'\u2019" and 0 <= following < len(text)
+            and word_character(text[following]))
+
+
 def replace_text(book: BookText, start: int, end: int, text: str,
                  *, bold: bool = False, italic: bool = False) -> BookText:
     before, selected, after = _range_parts(book, start, end)
-    if book.text[start:end] == text:
+    original_text = book.text
+    if original_text[start:end] == text:
         return book
     affected_block = None
     structural_blocks = None
     if book.blocks:
         matches = [block for block in book.blocks if block.start <= start <= end <= block.end]
-        if len(matches) == 1 and "\n\n" not in text and matches[0].kind != "scene_break":
+        if (len(matches) == 1 and "\n\n" not in text and matches[0].kind != "scene_break"
+                and not _joined_paragraph_breaks(book, start, end, text)):
             affected_block = matches[0]
             if affected_block.protected:
                 raise ValueError("This block contains unsupported OCR markup and is protected.")
@@ -315,9 +414,33 @@ def replace_text(book: BookText, start: int, end: int, text: str,
         for block in book.blocks
     )
     reviews = []
+    edited_text = None
     for review in book.reviews:
         if review.start is None or review.end is None:
             reviews.append(review)
+        elif (review.kind == "removal" and review.status == "accepted" and review.start == review.end
+              and not start < review.start < end):
+            # At an insertion point, keep the removal before the newly inserted text.
+            point = review.start + delta if start < review.start and end <= review.start else review.start
+            reviews.append(replace(review, start=point, end=point))
+        elif (review.kind == "spelling" and review.start < review.end
+              and ((end <= review.start and end >= review.start - 1)
+                   or (start >= review.end and start <= review.end + 1))):
+            before_review = end <= review.start
+            new_start = review.start + delta if before_review else review.start
+            new_end = review.end + delta if before_review else review.end
+            direction = -1 if before_review else 1
+            old_boundary = review.start if before_review else review.end
+            new_boundary = new_start if before_review else new_end
+            touches = end == review.start if before_review else start == review.end
+            if edited_text is None:
+                edited_text = original_text[:start] + text + original_text[end:]
+            attached = _spelling_boundary_attached(edited_text, new_boundary, direction)
+            if attached and (touches or not _spelling_boundary_attached(original_text, old_boundary, direction)):
+                reviews.append(replace(review, status="stale", start=None, end=None,
+                                       previous_status=review.previous_status or review.status))
+            else:
+                reviews.append(replace(review, start=new_start, end=new_end))
         elif start <= review.end and review.start <= end:
             reviews.append(replace(review, status="stale", start=None, end=None,
                                    previous_status=review.previous_status or review.status))
@@ -325,7 +448,7 @@ def replace_text(book: BookText, start: int, end: int, text: str,
             reviews.append(replace(review, start=review.start + delta, end=review.end + delta))
         else:
             reviews.append(review)
-    return BookText(before + added + after, tuple(markers), blocks, tuple(reviews), book.dictionary)
+    return BookText(_join_runs(before, added, after), tuple(markers), blocks, tuple(reviews), book.dictionary)
 
 
 def set_style(book: BookText, start: int, end: int, *,
@@ -344,10 +467,12 @@ def set_style(book: BookText, start: int, end: int, *,
         replace(review, status="stale", start=None, end=None,
                 previous_status=review.previous_status or review.status)
         if review.start is not None and review.end is not None
-        and start < review.end and review.start < end else review
+        and start < review.end and review.start < end
+        and not (review.kind == "removal" and review.status == "accepted" and review.start == review.end)
+        else review
         for review in book.reviews
     )
-    return BookText(before + styled + after, book.markers, book.blocks, reviews, book.dictionary)
+    return BookText(_join_runs(before, styled, after), book.markers, book.blocks, reviews, book.dictionary)
 
 
 def set_block_kind(book: BookText, block_id: str,
@@ -470,7 +595,7 @@ def set_removal_decision(book: BookText, review_id: str,
         if not restored:
             raise ValueError("The removal cannot be restored.")
         restored = (TextRun(review.original, origin="ocr", sources=review.sources, exact_source=True),)
-        changed = replace(changed, runs=before + restored + after)
+        changed = replace(changed, runs=_join_runs(before, restored, after))
     else:
         changed = replace_text(book, review.start, review.end, "")
         end = review.start
@@ -588,18 +713,23 @@ def paragraph_boundary_range(book: BookText, review: Review) -> tuple[int, int]:
     left_page, right_page = boundary_pages(review)
     if review.status == "stale":
         raise ValueError("The boundary changed; review its text manually.")
-    marker = next((item for item in book.markers if item.page == right_page), None)
-    if marker is None or not any(item.page == left_page for item in book.markers):
+    marker_index = bisect_right(book.markers, right_page, key=lambda item: item.page) - 1
+    marker = book.markers[marker_index] if marker_index >= 0 and book.markers[marker_index].page == right_page else None
+    left_index = bisect_right(book.markers, left_page, key=lambda item: item.page) - 1
+    if marker is None or left_index < 0 or book.markers[left_index].page != left_page:
         raise ValueError("The boundary's source pages are unavailable.")
     text = book.text
     position = marker.position
-    start = len(text[:position].rstrip())
-    end = position + len(text[position:]) - len(text[position:].lstrip())
+    start = position
+    while start > 0 and text[start - 1].isspace():
+        start -= 1
+    end = position
+    while end < len(text) and text[end].isspace():
+        end += 1
     if start == 0 or end >= len(text) or text[start:end] not in ("", " ", "\n\n"):
         raise ValueError("The paragraph separator cannot be mapped safely.")
     left_position = start - 1
-    _, left_runs, _ = _range_parts(book, left_position, start)
-    if left_runs and not left_runs[0].sources and text[left_position] in WORD_JOIN_HYPHENS:
+    if not _run_at(book, left_position).sources and text[left_position] in WORD_JOIN_HYPHENS:
         join = boundary_word_join(book, review)
         if join is not None and join.status == "rejected" and join.start is not None and join.end is not None:
             details = dict(join.details)
@@ -610,12 +740,14 @@ def paragraph_boundary_range(book: BookText, review: Review) -> tuple[int, int]:
             if (text[join.start:join.end] == expected
                     and left_position == join.start + len(left)):
                 left_position -= 1
-    for first, last, page in ((left_position, left_position + 1, left_page), (end, end + 1, right_page)):
-        _, runs, _ = _range_parts(book, first, last)
-        if not runs or any({source.page for source in run.sources} != {page} for run in runs):
+    for first, page in ((left_position, left_page), (end, right_page)):
+        if {source.page for source in _run_at(book, first).sources} != {page}:
             raise ValueError("The boundary no longer has unique source text on both sides.")
-    blocks = [block for block in book.blocks
-              if block.start <= start - 1 < block.end or block.start <= end < block.end]
+    blocks = []
+    for point in (start - 1, end):
+        index = bisect_right(book.blocks, point, key=lambda block: block.start) - 1
+        if index >= 0 and point < book.blocks[index].end and not (blocks and blocks[-1] is book.blocks[index]):
+            blocks.append(book.blocks[index])
     if not blocks or any(block.kind != "paragraph" or block.protected or block.centered for block in blocks):
         raise ValueError("Only ordinary, unprotected paragraphs can be joined or separated.")
     if start != end and text[start:end] == "\n\n":
@@ -860,33 +992,104 @@ def set_review_decision(book: BookText, review_id: str,
     return BookText(updated.runs, updated.markers, updated.blocks, reviews, updated.dictionary)
 
 
+_ITEM_ENCODERS = {
+    "runs": lambda run: {**vars(run), "sources": [dict(vars(source)) for source in run.sources]},
+    "markers": lambda marker: dict(vars(marker)),
+    "blocks": lambda block: {**vars(block), "sources": [dict(vars(source)) for source in block.sources]},
+    "reviews": lambda review: {**vars(review), "sources": [dict(vars(source)) for source in review.sources],
+                               "details": [list(item) for item in review.details]},
+}
+
+
 def _encode(book: BookText) -> dict:
-    return {"runs": [{**vars(run), "sources": [dict(vars(source)) for source in run.sources]}
-                     for run in book.runs],
-            "markers": [dict(vars(marker)) for marker in book.markers],
-            "blocks": [{**vars(block), "sources": [dict(vars(source)) for source in block.sources]}
-                       for block in book.blocks],
-            "reviews": [{**vars(review), "sources": [dict(vars(source)) for source in review.sources],
-                         "details": [list(item) for item in review.details]}
-                        for review in book.reviews],
+    return {**{key: [encode(item) for item in getattr(book, key)] for key, encode in _ITEM_ENCODERS.items()},
             "dictionary": list(book.dictionary)}
 
 
-def _decode(value: dict) -> BookText:
-    return BookText(
-        tuple(TextRun(
-            text=run["text"], bold=run["bold"], italic=run["italic"], origin=run["origin"],
-            sources=tuple(SourceSpan(**source) for source in run["sources"]),
-            exact_source=run["exact_source"],
-        ) for run in value["runs"]),
-        tuple(PageMarker(**marker) for marker in value["markers"]),
-        tuple(Block(**{**block, "sources": tuple(SourceSpan(**s) for s in block.get("sources", []))})
-              for block in value.get("blocks", [])),
-        tuple(Review(**{**review, "sources": tuple(SourceSpan(**s) for s in review["sources"]),
-                        "details": tuple(tuple(item) for item in review.get("details", []))})
-              for review in value.get("reviews", [])),
-        tuple(value.get("dictionary", [])),
-    )
+def _decode_run(run: dict) -> TextRun:
+    return TextRun(text=run["text"], bold=run["bold"], italic=run["italic"], origin=run["origin"],
+                   sources=tuple(SourceSpan(**source) for source in run["sources"]),
+                   exact_source=run["exact_source"])
+
+
+_ITEM_DECODERS = {
+    "runs": _decode_run,
+    "markers": lambda marker: PageMarker(**marker),
+    "blocks": lambda block: Block(**{**block, "sources": tuple(SourceSpan(**s) for s in block.get("sources", []))}),
+    "reviews": lambda review: Review(**{**review, "sources": tuple(SourceSpan(**s) for s in review["sources"]),
+                                        "details": tuple(tuple(item) for item in review.get("details", []))}),
+}
+
+
+def _decode(value: dict, reference: "tuple[BookText, _Canonical] | None" = None) -> BookText:
+    """Decode a document, reusing reference objects whose encoded dict is passed through unchanged."""
+    parts = []
+    for key, decode in _ITEM_DECODERS.items():
+        items = value[key] if key in ("runs", "markers") else value.get(key, [])
+        if reference is None:
+            parts.append(tuple(decode(item) for item in items))
+            continue
+        book, canonical = reference
+        known = {id(encoded): item for encoded, item in zip(canonical.encoded[key], getattr(book, key))}
+        parts.append(tuple(known.get(id(item)) or decode(item) for item in items))
+    return BookText(*parts, tuple(value.get("dictionary", [])))
+
+
+_JSON = json.JSONEncoder(ensure_ascii=False)
+
+
+@dataclass
+class _Canonical:
+    """The saved JSON form of a book, split per item so unchanged items can be reused."""
+    encoded: dict
+    fragments: dict[str, list[str]]
+    content: str
+    digest: str
+
+
+_CANONICAL_CACHE: dict[int, tuple[BookText, _Canonical]] = {}
+_CANONICAL_CACHE_SIZE = 4
+_CANONICAL_LOCK = threading.Lock()
+
+
+def _canonical(book: BookText, reference: BookText | None = None) -> _Canonical:
+    """Return exactly json.dumps(_encode(book), ensure_ascii=False) plus its digest, with caching.
+
+    Items shared by identity with a cached reference book reuse its encoded dicts and JSON fragments.
+    The cache holds the books themselves, so identities cannot be recycled while entries exist.
+    """
+    with _CANONICAL_LOCK:
+        cached = _CANONICAL_CACHE.pop(id(book), None)
+        if cached is not None:
+            _CANONICAL_CACHE[id(book)] = cached
+            return cached[1]
+        known = _CANONICAL_CACHE.get(id(reference)) if reference is not None else None
+    encoded, fragments = {}, {}
+    for key, encode in _ITEM_ENCODERS.items():
+        lookup = {}
+        if known is not None:
+            lookup = {id(item): index for index, item in enumerate(getattr(known[0], key))}
+        values, texts = [], []
+        for item in getattr(book, key):
+            index = lookup.get(id(item))
+            if index is None:
+                value = encode(item)
+                values.append(value)
+                texts.append(_JSON.encode(value))
+            else:
+                values.append(known[1].encoded[key][index])
+                texts.append(known[1].fragments[key][index])
+        encoded[key], fragments[key] = values, texts
+    encoded["dictionary"] = list(book.dictionary)
+    # Matches json.dumps's default separators, so the content and its digest are unchanged.
+    content = ("{" + ", ".join(f'"{key}": [' + ", ".join(fragments[key]) + "]" for key in _ITEM_ENCODERS)
+               + ', "dictionary": ' + _JSON.encode(encoded["dictionary"]) + "}")
+    result = _Canonical(encoded, fragments, content, _history_digest(content))
+    with _CANONICAL_LOCK:
+        _CANONICAL_CACHE[id(book)] = (book, result)
+        while len(_CANONICAL_CACHE) > _CANONICAL_CACHE_SIZE:
+            del _CANONICAL_CACHE[next(iter(_CANONICAL_CACHE))]
+    return result
 
 
 def _sequence_patch(before: list, after: list) -> dict:
@@ -910,6 +1113,153 @@ def _patch_sequence(items: list, patch: dict, reverse: bool) -> list:
     return items[:index] + replacement + items[index + len(expected):]
 
 
+def _changed_span(old: str, new: str) -> tuple[int, int, int]:
+    limit = min(len(old), len(new))
+    prefix = 0
+    chunk = 4096
+    while prefix + chunk <= limit and old[prefix:prefix + chunk] == new[prefix:prefix + chunk]:
+        prefix += chunk
+    while prefix < limit and old[prefix] == new[prefix]:
+        prefix += 1
+    old_end, new_end = len(old), len(new)
+    while (old_end - chunk >= prefix and new_end - chunk >= prefix
+           and old[old_end - chunk:old_end] == new[new_end - chunk:new_end]):
+        old_end -= chunk
+        new_end -= chunk
+    while old_end > prefix and new_end > prefix and old[old_end - 1] == new[new_end - 1]:
+        old_end -= 1
+        new_end -= 1
+    return prefix, old_end, new_end
+
+
+def _text_patch(before: str, after: str) -> dict:
+    start, old_end, new_end = _changed_span(before, after)
+    return {"start": start, "before": before[start:old_end], "after": after[start:new_end]}
+
+
+def _run_descriptions(runs: list) -> list:
+    return [{**{key: value for key, value in run.items() if key != "text"},
+             "length": len(run["text"])} for run in runs]
+
+
+def _run_patch(before: list, after: list) -> dict:
+    patch = _sequence_patch(before, after)
+    old, new = patch["before"], patch["after"]
+    return {"index": patch["index"], "before": _run_descriptions(old),
+            "after": _run_descriptions(new),
+            "text": _text_patch("".join(run["text"] for run in old),
+                                "".join(run["text"] for run in new))}
+
+
+def _patch_runs(runs: list, patch: dict, reverse: bool) -> list:
+    index = patch["index"]
+    expected = patch["after" if reverse else "before"]
+    replacement = patch["before" if reverse else "after"]
+    selected = runs[index:index + len(expected)]
+    if index < 0 or index > len(runs) or _run_descriptions(selected) != expected:
+        raise ValueError("Book history no longer matches the saved document.")
+    text = "".join(run["text"] for run in selected)
+    change = patch["text"]
+    start = change["start"]
+    old = change["after" if reverse else "before"]
+    new = change["before" if reverse else "after"]
+    if start < 0 or start > len(text) or text[start:start + len(old)] != old:
+        raise ValueError("Book history no longer matches the saved document.")
+    text = text[:start] + new + text[start + len(old):]
+    if sum(run["length"] for run in replacement) != len(text):
+        raise ValueError("Book history no longer matches the saved document.")
+    updated = []
+    position = 0
+    for run in replacement:
+        length = run["length"]
+        updated.append({**{key: value for key, value in run.items() if key != "length"},
+                        "text": text[position:position + length]})
+        position += length
+    return runs[:index] + updated + runs[index + len(expected):]
+
+
+def _shift_positions(items: list, fields: tuple[str, ...], start: int, delta: int,
+                     excluded: set[tuple[int, str]] | None = None) -> list:
+    result = []
+    for index, item in enumerate(items):
+        shifted = {field: item[field] + delta for field in fields
+                   if item[field] is not None and item[field] >= start
+                   and (excluded is None or (index, field) not in excluded)}
+        # Unchanged items keep their identity so decoding and encoding can reuse them.
+        result.append({**item, **shifted} if shifted else item)
+    return result
+
+
+_POSITION_FIELDS = {"markers": ("position",), "blocks": ("start", "end"),
+                    "reviews": ("start", "end")}
+
+
+def _history_digest(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _history_change(before: dict, after: dict, before_digest: str, after_digest: str) -> dict:
+    text = _text_patch("".join(run["text"] for run in before["runs"]),
+                       "".join(run["text"] for run in after["runs"]))
+    shift = {"start": text["start"] + len(text["before"]),
+             "delta": len(text["after"]) - len(text["before"])}
+    unshifted = {}
+    if shift["delta"] < 0:
+        for key, fields in _POSITION_FIELDS.items():
+            exceptions = [[index, field] for index, item in enumerate(before[key]) for field in fields
+                          if item[field] is not None
+                          and shift["start"] + shift["delta"] <= item[field] < shift["start"]]
+            if exceptions:
+                unshifted[key] = exceptions
+    patches = {}
+    if before["runs"] != after["runs"]:
+        patches["runs"] = _run_patch(before["runs"], after["runs"])
+    for key in ("markers", "blocks", "reviews", "dictionary"):
+        original = before[key]
+        if key in _POSITION_FIELDS and shift["delta"]:
+            original = _shift_positions(original, _POSITION_FIELDS[key], **shift)
+        if original != after[key]:
+            patches[key] = _sequence_patch(original, after[key])
+    return {"shift": shift, "unshifted": unshifted, "patches": patches,
+            "before": before_digest, "after": after_digest}
+
+
+def _apply_history(encoded: dict, change: dict, reverse: bool) -> dict:
+    result = dict(encoded)
+    shift = change["shift"]
+    patches = change["patches"]
+    if not reverse and shift["delta"]:
+        for key, fields in _POSITION_FIELDS.items():
+            result[key] = _shift_positions(result[key], fields, **shift)
+    for key, patch in patches.items():
+        if key == "runs":
+            result[key] = _patch_runs(result[key], patch, reverse)
+        else:
+            result[key] = _patch_sequence(result[key], patch, reverse)
+    if reverse and shift["delta"]:
+        # Exceptions were restored to their shifted positions before reversing the shift.
+        threshold = shift["start"] + shift["delta"]
+        for key, fields in _POSITION_FIELDS.items():
+            excluded = {tuple(item) for item in change["unshifted"].get(key, [])}
+            result[key] = _shift_positions(result[key], fields, threshold, -shift["delta"], excluded)
+    return result
+
+
+def ensure_history_format(db: sqlite3.Connection) -> None:
+    """Discard legacy history once, within the caller's write transaction."""
+    if not db.in_transaction:
+        raise ValueError("A write transaction is required.")
+    if db.execute("SELECT id FROM book_document WHERE id = 1").fetchone() is None:
+        raise ValueError("The book document is missing.")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(book_document)")}
+    if "history_format" not in columns:
+        db.execute("ALTER TABLE book_document ADD COLUMN history_format INTEGER NOT NULL DEFAULT 2")
+        db.execute("DELETE FROM book_document_history")
+        db.execute("UPDATE book_document SET history_cursor = 0")
+    elif db.execute("SELECT history_format FROM book_document WHERE id = 1").fetchone()[0] != 2:
+        raise ValueError("Unsupported book history format.")
+
+
 def create_document(db: sqlite3.Connection, book: BookText) -> None:
     """Create a document in a transaction owned by the caller."""
     if not db.in_transaction:
@@ -920,7 +1270,8 @@ def create_document(db: sqlite3.Connection, book: BookText) -> None:
             version INTEGER NOT NULL,
             revision INTEGER NOT NULL,
             history_cursor INTEGER NOT NULL,
-            content TEXT NOT NULL
+            content TEXT NOT NULL,
+            history_format INTEGER NOT NULL
         )
     """)
     db.execute("""
@@ -930,7 +1281,7 @@ def create_document(db: sqlite3.Connection, book: BookText) -> None:
         )
     """)
     version = 4 if any(block.kind in VISUAL_HEADINGS for block in book.blocks) else 3
-    db.execute("INSERT INTO book_document VALUES (1, ?, 0, 0, ?)",
+    db.execute("INSERT INTO book_document VALUES (1, ?, 0, 0, ?, 2)",
                (version, json.dumps(_encode(book), ensure_ascii=False)))
 
 
@@ -952,7 +1303,7 @@ def save_document(db: sqlite3.Connection, expected_revision: int, book: BookText
         previous, revision = load_document(db)
         if revision != expected_revision:
             raise ValueError("The book changed while editing.")
-        before = _encode(previous)
+        before = _canonical(previous)
     else:
         row = db.execute("SELECT version, revision, content FROM book_document WHERE id = 1").fetchone()
         if row is None:
@@ -962,42 +1313,58 @@ def save_document(db: sqlite3.Connection, expected_revision: int, book: BookText
         revision = row[1]
         if revision != expected_revision:
             raise ValueError("The book changed while editing.")
-        before = _encode(expected_book)
-        if row[2] != json.dumps(before, ensure_ascii=False):
+        previous = expected_book
+        before = _canonical(expected_book)
+        if row[2] != before.content:
             previous, _ = load_document(db)
             if previous != expected_book:
                 raise ValueError("The book changed while editing.")
-            before = _encode(previous)
-    after = _encode(book)
-    if before == after:
+            before = _canonical(previous)
+    after = _canonical(book, previous)
+    if before.encoded == after.encoded:
         return revision
+    ensure_history_format(db)
     row = db.execute("SELECT version, history_cursor FROM book_document WHERE id = 1").fetchone()
     if row is None:
         raise ValueError("The book document is missing.")
     version, cursor = row
     version = max(version, 4 if any(block.kind in VISUAL_HEADINGS for block in book.blocks) else 3)
-    patches = {key: _sequence_patch(before[key], after[key])
-               for key in ("runs", "markers", "blocks", "reviews", "dictionary")}
+    change = _history_change(before.encoded, after.encoded, before.digest, after.digest)
     db.execute("DELETE FROM book_document_history WHERE sequence > ?", (cursor,))
     db.execute("INSERT INTO book_document_history (sequence, change) VALUES (?, ?)",
-               (cursor + 1, json.dumps(patches, ensure_ascii=False)))
+               (cursor + 1, json.dumps(change, ensure_ascii=False)))
     updated = db.execute(
         "UPDATE book_document SET version = ?, revision = ?, history_cursor = ?, content = ? "
         "WHERE id = 1 AND revision = ?",
-        (version, revision + 1, cursor + 1, json.dumps(after, ensure_ascii=False), revision),
+        (version, revision + 1, cursor + 1, after.content, revision),
     )
     if updated.rowcount != 1:
         raise ValueError("The book changed while editing.")
     return revision + 1
 
 
-def move_history(db: sqlite3.Connection, expected_revision: int, *, undo: bool) -> tuple[BookText, int]:
-    """Undo or redo one command in the caller's write transaction."""
+def move_history(db: sqlite3.Connection, expected_revision: int, *, undo: bool,
+                 current: BookText | None = None) -> tuple[BookText, int]:
+    """Undo or redo one command in the caller's write transaction.
+
+    ``current`` is the caller's copy of the saved book; it is used only if it serializes to exactly
+    the stored content, otherwise the stored document is decoded as usual.
+    """
     if not db.in_transaction:
         raise ValueError("A write transaction is required.")
-    current, revision = load_document(db)
+    row = db.execute("SELECT version, revision, content FROM book_document WHERE id = 1").fetchone()
+    if row is None:
+        raise ValueError("The book document is missing.")
+    if row[0] not in (1, 2, 3, 4):
+        raise ValueError("Unsupported book document version.")
+    revision = row[1]
     if revision != expected_revision:
         raise ValueError("The book changed while editing.")
+    encoded = _canonical(current) if current is not None else None
+    if encoded is None or encoded.content != row[2]:
+        current = _decode(json.loads(row[2]))
+        encoded = _canonical(current)
+    ensure_history_format(db)
     row = db.execute("SELECT version, history_cursor FROM book_document WHERE id = 1").fetchone()
     if row is None:
         raise ValueError("The book document is missing.")
@@ -1006,23 +1373,19 @@ def move_history(db: sqlite3.Connection, expected_revision: int, *, undo: bool) 
     history = db.execute("SELECT change FROM book_document_history WHERE sequence = ?", (sequence,)).fetchone()
     if history is None:
         raise ValueError("Nothing to undo." if undo else "Nothing to redo.")
-    patches = json.loads(history[0])
-    for key, defaults in (("blocks", {"protected": False, "sources": []}),
-                          ("reviews", {"details": []})):
-        if key in patches:
-            for side in ("before", "after"):
-                for item in patches[key][side]:
-                    for field, default in defaults.items():
-                        item.setdefault(field, default)
-    encoded = _encode(current)
-    after = {key: _patch_sequence(encoded[key], patches[key], undo) if key in patches else encoded[key]
-             for key in ("runs", "markers", "blocks", "reviews", "dictionary")}
-    book = _decode(after)
+    change = json.loads(history[0])
+    if encoded.digest != change["after" if undo else "before"]:
+        raise ValueError("Book history no longer matches the saved document.")
+    after = _apply_history(encoded.encoded, change, undo)
+    book = _decode(after, (current, encoded))
+    saved = _canonical(book, current)
+    if saved.digest != change["before" if undo else "after"]:
+        raise ValueError("Book history no longer matches the saved document.")
     updated = db.execute(
         "UPDATE book_document SET version = ?, revision = ?, history_cursor = ?, content = ? "
         "WHERE id = 1 AND revision = ?",
         (max(version, 3), revision + 1, cursor - 1 if undo else cursor + 1,
-         json.dumps(after, ensure_ascii=False), revision),
+         saved.content, revision),
     )
     if updated.rowcount != 1:
         raise ValueError("The book changed while editing.")

@@ -53,7 +53,9 @@ _OFFICE = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 _TEXT = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
 _STYLE = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
 _FO = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!>\-])")
+# "~" opens "~~~" code fences and GFM strikethrough; "|" and "^" start Pandoc pipe tables
+# and superscripts. Line starts only occur at block starts because "\n" becomes "<br />".
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!>\-~|^])")
 
 
 def _validate_document(book: BookText) -> None:

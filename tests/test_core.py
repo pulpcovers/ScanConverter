@@ -102,6 +102,46 @@ class ScanConverterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsafe"):
             core.inspect_source(unsafe)
 
+    def test_high_bit_depth_grayscale_pages_are_scaled_not_clipped(self):
+        gradient = [x * 257 for x in range(256)] * 8
+        entries = []
+        for name, mode, image_format in (("page1.png", "I;16", "PNG"), ("page2.tiff", "I;16", "TIFF"),
+                                         ("page3.tiff", "I;16B", "TIFF"), ("page4.tiff", "I", "TIFF")):
+            image = Image.new(mode, (256, 8))
+            image.putdata(gradient)
+            data = io.BytesIO()
+            image.save(data, format=image_format)
+            entries.append((name, data.getvalue()))
+        project = core.create_project(self.archive(entries), core.inspect_archive(self.root / "book.cbz"), 1, 4)
+        for name, _ in entries:
+            page = core.page_image(project, name)
+            self.assertEqual(page.mode, "RGB")
+            self.assertEqual([page.getpixel((x, 0)) for x in (0, 1, 128, 255)],
+                             [(0, 0, 0), (1, 1, 1), (128, 128, 128), (255, 255, 255)], name)
+        wide = Image.new("I", (3, 1))
+        wide.putdata([-2 ** 31, 0, 2 ** 31 - 1])
+        self.assertEqual(list(core.eight_bit(wide).getdata()), [0, 128, 255])
+        small = Image.new("I", (2, 1))
+        small.putdata([0, 200])
+        self.assertEqual(list(core.eight_bit(small).getdata()), [0, 200])
+
+    def test_macos_metadata_entries_are_ignored_not_pages(self):
+        source = self.archive([
+            ("__MACOSX/book/._001.png", b"\x00\x05\x16\x07"), ("__macosx/deep/real.png", None),
+            ("book/._002.png", b"\x00\x05\x16\x07"), ("book/001.png", None), ("book/002.png", None),
+        ]).rename(self.root / "finder.zip")
+        inventory = core.inspect_source(source)
+        self.assertEqual(inventory.pages, ["book/001.png", "book/002.png"])
+        self.assertEqual(sorted(inventory.ignored),
+                         ["__MACOSX/book/._001.png", "__macosx/deep/real.png", "book/._002.png"])
+        folder = self.root / "exfat"
+        folder.mkdir()
+        Image.new("RGB", (10, 10)).save(folder / "001.png")
+        (folder / "._001.png").write_bytes(b"\x00\x05\x16\x07")
+        inventory = core.inspect_source(folder)
+        self.assertEqual(inventory.pages, ["001.png"])
+        self.assertEqual(inventory.ignored, ["._001.png"])
+
     def test_image_folder_natural_order_formats_and_owned_snapshot(self):
         source = self.root / "Scans.edition"
         source.mkdir()
@@ -234,6 +274,19 @@ class ScanConverterTests(unittest.TestCase):
             pages = db.execute("SELECT * FROM pages").fetchall()
         self.assertEqual([(p["number"], p["entry"]) for p in pages], [(2, "page2.png")])
         self.assertEqual(core.page_image(project, pages[0]["entry"]).size, (20, 20))
+
+    def test_failed_creation_removes_only_its_own_workspace(self):
+        source = self.archive([("page1.png", None), ("page2.png", None)])
+        inventory = core.inspect_archive(source)
+        kept = core.create_project(source, inventory, 1, 2)
+        with patch.object(core, "ensure_page_edit_tables", side_effect=core.sqlite3.OperationalError("disk full")):
+            with self.assertRaisesRegex(core.sqlite3.OperationalError, "^disk full$"):
+                core.create_project(source, inventory, 1, 2)
+        changed = core.ROOT / "test_inputs" / "galaxy-sample.cbz"
+        with self.assertRaisesRegex(ValueError, "Source changed during import"):
+            core.create_project(changed, inventory, 1, 2)
+        self.assertEqual(list(core.WORKSPACES.iterdir()), [kept])
+        self.assertTrue((kept / "project.sqlite3").is_file())
 
     def test_project_name_is_saved_and_workspace_is_safe_and_unique(self):
         source = self.archive([("page.png", None)])

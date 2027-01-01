@@ -71,8 +71,9 @@ Launch the app:
    the project name and import.
 2. Select **Process / retry pages**. Processing runs in a separate local
    process; successful pages and their OCR results are saved individually.
-   Failed pages show an error and can be retried without reprocessing completed
-   pages. Closing during processing asks for confirmation; completed pages
+   The status identifies failed pages; select one in **Pages** to read its saved
+   error. Use **Process / retry pages** to retry them without reprocessing
+   completed pages. Closing during processing asks for confirmation; completed pages
    remain saved and the interrupted page starts over on retry.
 3. Editing is locked until all selected pages are complete. Once ready, edit
    the whole book beside the source scan.
@@ -104,13 +105,25 @@ or ODT.
 
 ## Edit and navigate
 
-Edit directly in the book text. Changes save automatically; **Undo** and
-**Redo** persist after reopening. Use the formatting controls for bold,
+Edit directly in the book text. Typing saves automatically after a half-second
+pause; changes since the last save could be lost if the app or computer crashes.
+Pending typing is saved before commands, export, opening another project, and
+closing. Typing within one pause is grouped for Undo. **Undo** and
+**Redo** persist after reopening. In the editor, use Ctrl+Z to undo and Ctrl+Y
+or Ctrl+Shift+Z to redo. Undo and Redo keep your place in the book where
+possible. On the first opening of a project created
+with the previous history format, its existing undo/redo history is cleared;
+the saved book and review decisions are unchanged. Use the formatting controls for bold,
 italic, parts, chapters, sections, normal text, quotes, centering, and scene
 breaks. Select a **Book outline** entry with a click or Enter to navigate to
 that heading. Enter starts a paragraph; Shift+Enter inserts a single line
-break. Pasted content is plain text; the app asks before discarding rich-text
-formatting.
+break. Typing in the blank line between paragraphs creates a new paragraph.
+Backspace at the start of a paragraph joins it to the previous one, adding a
+space only when needed. Protected blocks and scene breaks cannot be joined
+this way.
+Pasted or dropped content is plain text; the app asks before discarding
+rich-text formatting from other applications. Text copied or dragged within
+the editor is inserted without asking.
 
 On new imports, supported OCR heading and emphasis markup becomes formatting
 in the book. Headings without an accepted chapter classification retain their
@@ -140,6 +153,8 @@ reject; these shortcuts do not apply while editing text.
 
 - **Spelling:** accept or reject a suggestion, or choose **Custom
   correction...** to enter a replacement starting from the original OCR text.
+  Adjacent punctuation preserves the suggestion; edits that change or join the
+  flagged word mark it stale.
   Some findings have no proposed replacement. **Mark word correct** adds a
   word to the project dictionary, hiding matching pending suggestions.
   **Project dictionary...** edits the list, one word per line. Matching ignores
@@ -147,7 +162,9 @@ reject; these shortcuts do not apply while editing text.
   reveals still-pending occurrences; saved decisions are not changed.
 - **Removals and headings:** automatic header/footer removals and chapter
   candidates are heuristics. Check the scan; reject a removal to restore it
-  where safely mapped. Selecting **Part**, **Chapter**, or **Section**
+  where safely mapped. Text inserted at a removal's position appears after the
+  restored header or footer; edits crossing that position can make it unsafe
+  to restore automatically. Selecting **Part**, **Chapter**, or **Section**
   classifies a heading for the outline and EPUB contents. In older projects,
   this can also interpret a supported protected OCR heading while preserving
   its bold and italic formatting.
@@ -166,14 +183,18 @@ reject; these shortcuts do not apply while editing text.
   may prevent an automatic change; review those manually. These decisions
   support undo/redo.
 
-**Recheck spelling** checks the saved book locally and adds findings without
-replacing existing decisions. It also suggests missing page-ending word joins,
-including formatted and Unicode fragments; new suggestions remain pending.
-Recheck removes pending or stale unmapped spelling items only when the flagged
-text is absent or duplicates a unique mapped finding with the same text,
-correction, and source spans. It does not revalidate other issue types. If the
-book changes during the check, results are discarded. Recheck changes can be
-undone.
+**Recheck issues** checks the saved book locally for spelling and page-ending
+word joins, and revalidates chapter, removal, boundary, and protected-markup
+issues using the current book and saved OCR evidence. It removes issue records
+that can no longer be mapped, including records of earlier decisions; this does
+not reverse their text or formatting changes. Safely identifiable findings can
+be rediscovered. Pending spelling findings are checked again; a custom
+correction is retained if its finding is still reported. Protected markup
+remains protected, and its text is not spellchecked until resolved. If the
+check is running, editing and review actions are temporarily disabled; you
+can still navigate the book and scans. If another window changes the project,
+the check cannot be saved and reports an error. Recheck changes, including
+removed records, can be undone.
 
 ## Export
 
@@ -181,7 +202,7 @@ After processing and reviewing the book, choose **Export** and select
 **Markdown**, **Word document**, **OpenDocument**, or **EPUB 3**. Choose a destination
 and filename. The export uses the saved whole-book revision, including edits,
 formatting, headings, quotes, and scene breaks; it does not change the original
-OCR. Export is unavailable while processing, rechecking spelling,
+OCR. Export is unavailable while processing, rechecking issues,
 or resolving unsaved text.
 
 Pending or stale review issues prompt for confirmation. Protected OCR markup
@@ -211,10 +232,13 @@ formatting and navigation can vary between readers.
   unreadable PDFs are rejected.
 - **CBZ / ZIP:** PNG, JPEG, and TIFF entries use natural filename ordering
   (for example, page2 before page10). Non-image entries are listed in preflight.
+  macOS metadata (anything under `__MACOSX/` and `._` files) is listed as
+  ignored in archive and folder imports, never as pages.
 - **RAR / CBR:** single-volume RAR3 and RAR5 image archives use the same
   ordering and preflight, then convert to the project's internal CBZ.
   Encrypted, multipart, and linked entries are rejected. Archive comments are
-  ignored. Solid archives may import slowly.
+  ignored. Each archive is extracted in one sequential pass, so large solid
+  archives import without re-reading the archive for every page.
 - **Image folder:** PNG, JPEG, and TIFF files directly inside the selected
   folder use the same natural ordering. Subfolders and non-image files are
   listed as ignored and are not copied; linked files are rejected.

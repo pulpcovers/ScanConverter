@@ -3,6 +3,7 @@
 import html
 import io
 import json
+import re
 import sqlite3
 import sys
 import zipfile
@@ -10,9 +11,9 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QProcess, QThread, Qt, QTimer
+from PySide6.QtCore import QMimeData, QProcess, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QCloseEvent, QFont, QKeyEvent, QKeySequence, QPixmap, QShortcut, QTextBlockFormat,
+    QColor, QCloseEvent, QDropEvent, QFont, QKeyEvent, QKeySequence, QPixmap, QShortcut, QTextBlockFormat,
     QTextCharFormat, QTextCursor, QTextFormat,
 )
 from PySide6.QtWidgets import (
@@ -23,7 +24,8 @@ from PySide6.QtWidgets import (
 
 import core
 from book_document import (
-    BlockKind, BookText, Review, boundary_pages, boundary_word_join, heading_level, insert_scene_break,
+    BlockKind, BookText, Review, _changed_span, boundary_pages, boundary_word_join, ensure_history_format,
+    heading_level, insert_scene_break,
     load_document, move_history,
     paragraph_boundary_range, remap_word_join, remove_scene_break, replace_text, resolve_boundary_manually,
     resolve_as_literal, save_document, set_block_alignment, set_block_kind, set_chapter_decision,
@@ -32,7 +34,7 @@ from book_document import (
 )
 from book_import import classify_protected_heading, initialize_project
 from book_exports import export_document
-from book_spellcheck import recheck_book
+from book_spellcheck import recheck_issues, saved_ocr_candidates
 from dictionary_utils import dictionary_key
 from epub_export import export_epub, validate_epub_metadata
 from project_files import PROJECTS, PROJECT_EXTENSION, create_project_file, read_project_file
@@ -40,79 +42,120 @@ from publication_metadata import (
     PublicationMetadata, generated_epub_identifier, load_metadata, read_cover, save_metadata,
 )
 
+_SCENE_TEXT = "* * *"
+_INTERNAL_MIME = "application/x-scanconverter-book-text"
+
+
+def _failed_page_summary(numbers: Sequence[int]) -> str:
+    if not numbers:
+        return ""
+    shown = ", ".join(str(number) for number in numbers[:8])
+    if len(numbers) > 8:
+        shown += f", ... ({len(numbers)} total)"
+    return (f"Failed OCR pages: {shown}. Select a failed page for details, then choose "
+            "Process / retry pages.")
+
+
+class _QtPositions(Sequence[int]):
+    """UTF-16 offsets of each Python position, stored sparsely as the astral characters' positions."""
+
+    def __init__(self, length: int, astral: list[int]):
+        self.length = length
+        self.astral = astral
+        self.astral_qt = [position + index for index, position in enumerate(astral)]
+
+    def __len__(self) -> int:
+        return self.length + 1
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[item] for item in range(*index.indices(len(self)))]
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError("Qt position index out of range.")
+        return index + bisect_left(self.astral, index)
+
+
+_ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
+
 
 class _Projection:
     def __init__(self, book: BookText):
         source = book.text
-        scenes = {block.start for block in book.blocks if block.kind == "scene_break"}
-        self.synthetic: list[bool] = []
-        self.to_model: Sequence[int]
-        self.to_display: Sequence[int]
+        self.scenes = tuple(sorted({block.start for block in book.blocks if block.kind == "scene_break"}))
+        self.scene_starts = tuple(position + len(_SCENE_TEXT) * index
+                                  for index, position in enumerate(self.scenes))
+        self.scene_ends = tuple(position + len(_SCENE_TEXT) for position in self.scene_starts)
         self.qt: Sequence[int]
-        if not scenes:
+        if not self.scenes:
             self.text = source
-            self.to_model = self.to_display = range(len(source) + 1)
         else:
-            chars: list[str] = []
-            to_model = [0]
-            to_display = [0] * (len(source) + 1)
-            for index in range(len(source) + 1):
-                if index in scenes:
-                    for char in "* * *":
-                        chars.append(char)
-                        self.synthetic.append(True)
-                        to_model.append(index)
-                to_display[index] = len(chars)
-                if index < len(source):
-                    chars.append(source[index])
-                    self.synthetic.append(False)
-                    to_model.append(index + 1)
-            self.text = "".join(chars)
-            self.to_model, self.to_display = to_model, to_display
-        if len(self.text.encode("utf-16-le", errors="surrogatepass")) == 2 * len(self.text):
-            self.qt = range(len(self.text) + 1)
-        else:
-            qt = [0]
-            for char in self.text:
-                qt.append(qt[-1] + (2 if ord(char) > 0xFFFF else 1))
-            self.qt = qt
+            parts = []
+            previous = 0
+            for position in self.scenes:
+                parts.extend((source[previous:position], _SCENE_TEXT))
+                previous = position
+            parts.append(source[previous:])
+            self.text = "".join(parts)
+        astral = [match.start() for match in _ASTRAL.finditer(self.text)]
+        self.qt = _QtPositions(len(self.text), astral) if astral else range(len(self.text) + 1)
+
+    def display_position(self, position: int) -> int:
+        return position + len(_SCENE_TEXT) * bisect_right(self.scenes, position)
+
+    def model_position(self, position: int) -> int:
+        index = bisect_right(self.scene_starts, position) - 1
+        if index >= 0 and position < self.scene_ends[index]:
+            return self.scenes[index]
+        return position - len(_SCENE_TEXT) * bisect_right(self.scene_ends, position)
 
     def python_position(self, qt_position: int) -> int:
-        index = bisect_left(self.qt, qt_position)
-        if index >= len(self.qt) or self.qt[index] != qt_position:
+        if isinstance(self.qt, _QtPositions):
+            index = qt_position - bisect_left(self.qt.astral_qt, qt_position)
+        else:
+            index = bisect_left(self.qt, qt_position)
+        if not 0 <= index < len(self.qt) or self.qt[index] != qt_position:
             raise ValueError("The selection splits a Unicode character.")
         return index
 
     def selection(self, start: int, end: int) -> tuple[int, int]:
         first, last = self.python_position(start), self.python_position(end)
-        if self.synthetic and any(self.synthetic[first:last]):
+        index = bisect_right(self.scene_ends, first)
+        if first < last and index < len(self.scenes) and self.scene_starts[index] < last:
             raise ValueError("Use the scene-break control to change a scene break.")
-        if first == last and 0 < first < len(self.synthetic) and self.synthetic[first - 1] and self.synthetic[first]:
-            raise ValueError("Use the scene-break control to change a scene break.")
-        return self.to_model[first], self.to_model[last]
-
-
-def _changed_span(old: str, new: str) -> tuple[int, int, int]:
-    limit = min(len(old), len(new))
-    prefix = 0
-    chunk = 4096
-    while prefix + chunk <= limit and old[prefix:prefix + chunk] == new[prefix:prefix + chunk]:
-        prefix += chunk
-    while prefix < limit and old[prefix] == new[prefix]:
-        prefix += 1
-    old_end, new_end = len(old), len(new)
-    while (old_end - chunk >= prefix and new_end - chunk >= prefix
-           and old[old_end - chunk:old_end] == new[new_end - chunk:new_end]):
-        old_end -= chunk
-        new_end -= chunk
-    while old_end > prefix and new_end > prefix and old[old_end - 1] == new[new_end - 1]:
-        old_end -= 1
-        new_end -= 1
-    return prefix, old_end, new_end
+        if first == last:
+            index = bisect_right(self.scene_starts, first) - 1
+            if index >= 0 and self.scene_starts[index] < first < self.scene_ends[index]:
+                raise ValueError("Use the scene-break control to change a scene break.")
+        return self.model_position(first), self.model_position(last)
 
 
 class _BookEdit(QTextEdit):
+    history_requested = Signal(bool)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.join_previous_paragraph: Callable[[], bool] | None = None
+        self._drop_confirmed = False
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if self.isReadOnly():
+            super().keyPressEvent(event)
+            return
+        if event.matches(QKeySequence.StandardKey.Undo):
+            self.history_requested.emit(True)
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.Redo):
+            self.history_requested.emit(False)
+            event.accept()
+            return
+        if (event.key() == Qt.Key.Key_Backspace and event.modifiers() == Qt.KeyboardModifier.NoModifier
+                and not self.textCursor().hasSelection() and self.join_previous_paragraph is not None
+                and self.join_previous_paragraph()):
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             cursor = self.textCursor()
             cursor.insertText("\n" if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else "\n\n")
@@ -120,21 +163,55 @@ class _BookEdit(QTextEdit):
             return
         super().keyPressEvent(event)
 
+    def createMimeDataFromSelection(self) -> QMimeData:
+        # Qt's own selection data reports a fixed format list, so copy it into plain QMimeData to add the marker.
+        selection = super().createMimeDataFromSelection()
+        data = QMimeData()
+        for mime_format in selection.formats():
+            data.setData(mime_format, selection.data(mime_format))
+        data.setData(_INTERNAL_MIME, b"1")
+        return data
+
+    @staticmethod
+    def _drops_formatting(source: QMimeData) -> bool:
+        # Only external rich text loses formatting; the editor's own copies are stored as plain text anyway.
+        return source.hasHtml() and not source.hasFormat(_INTERNAL_MIME)
+
+    def _confirm_plain_text(self) -> bool:
+        return QMessageBox.question(
+            self, "Paste as plain text?",
+            "Pasted formatting is not supported. Paste only the text?",
+        ) == QMessageBox.StandardButton.Yes
+
     def insertFromMimeData(self, source: QMimeData) -> None:
+        if self.isReadOnly():
+            return
         if not source.hasText():
             QMessageBox.warning(self, "Paste unavailable", "Only plain text can be pasted.")
             return
-        if source.hasHtml() and QMessageBox.question(
-            self, "Paste as plain text?",
-            "Pasted formatting is not supported. Paste only the text?",
-        ) != QMessageBox.StandardButton.Yes:
+        if not self._drop_confirmed and self._drops_formatting(source) and not self._confirm_plain_text():
             return
         self.insertPlainText(source.text())
 
+    def dropEvent(self, event: QDropEvent) -> None:
+        # Qt deletes a drag-moved selection before calling insertFromMimeData, so any confirmation
+        # must happen here; a declined drop is ignored before anything is removed.
+        source = event.mimeData()
+        if (not self.isReadOnly() and source is not None and source.hasText()
+                and self._drops_formatting(source) and not self._confirm_plain_text()):
+            event.ignore()
+            return
+        self._drop_confirmed = True
+        try:
+            super().dropEvent(event)
+        finally:
+            self._drop_confirmed = False
 
-class _SpellingThread(QThread):
-    def __init__(self, book: BookText, revision: int, parent: QWidget) -> None:
+
+class _ReviewThread(QThread):
+    def __init__(self, project: Path, book: BookText, revision: int, parent: QWidget) -> None:
         super().__init__(parent)
+        self.project = project
         self.book = book
         self.revision = revision
         self.result: BookText | None = None
@@ -144,9 +221,15 @@ class _SpellingThread(QThread):
         from language_tool import language_tool
 
         try:
+            with core.connect(self.project) as db:
+                db.execute("BEGIN")
+                row = db.execute("SELECT revision FROM book_document WHERE id = 1").fetchone()
+                if row is None or row["revision"] != self.revision:
+                    raise ValueError("The book changed before the recheck started.")
+                evidence = saved_ocr_candidates(db)
             with language_tool() as checker:
-                self.result = recheck_book(self.book, checker)
-        except (OSError, ValueError, RuntimeError) as exc:
+                self.result = recheck_issues(self.book, checker, evidence)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             self.error = str(exc)
 
 
@@ -278,7 +361,7 @@ class WholeBookWindow(QMainWindow):
         self.revision = 0
         self.projection: _Projection | None = None
         self.worker: QProcess | None = None
-        self.spelling_worker: _SpellingThread | None = None
+        self.spelling_worker: _ReviewThread | None = None
         self.worker_error = ""
         self.worker_stderr = ""
         self.unsaved = False
@@ -286,14 +369,26 @@ class WholeBookWindow(QMainWindow):
         self.following = True
         self.scan_number: int | None = None
         self.pending_issue_rows: list[int] = []
+        self.outline_rows: list[tuple[str, str, int]] = []
+        self.issue_rows: list[tuple[str, str, str, bool]] = []
         self.typing_style: tuple[bool, bool] | None = None
         self.typing_cursor: int | None = None
+        self.pending_base: BookText | None = None
+        self.save_timer = QTimer(self)
+        self.save_timer.setSingleShot(True)
+        self.save_timer.setInterval(500)
+        self.save_timer.timeout.connect(self.save_pending)
         self.preflight_class = preflight_class
         self.file_task_dialog_class = file_task_dialog_class
         self.follow_timer = QTimer(self)
         self.follow_timer.setSingleShot(True)
         self.follow_timer.setInterval(120)
         self.follow_timer.timeout.connect(self.update_follow_scan)
+        # Typing defers the whole-book outline/issue rebuild; ensure_book_lists() flushes it on demand.
+        self.lists_timer = QTimer(self)
+        self.lists_timer.setSingleShot(True)
+        self.lists_timer.setInterval(150)
+        self.lists_timer.timeout.connect(self.refresh_deferred_lists)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -314,7 +409,7 @@ class WholeBookWindow(QMainWindow):
             export_menu.addAction(label, lambda _checked=False, format=format: self.export_book(format))
         self.export_button.setMenu(export_menu)
         self.dictionary_button = QPushButton("Project dictionary...")
-        self.recheck_button = QPushButton("Recheck spelling")
+        self.recheck_button = QPushButton("Recheck issues")
         self.undo_button = QPushButton("Undo")
         self.redo_button = QPushButton("Redo")
         self.reload_button = QPushButton("Reload saved")
@@ -326,6 +421,7 @@ class WholeBookWindow(QMainWindow):
         toolbar.addStretch()
         layout.addLayout(toolbar)
         self.status = QLabel("Import a book or open a new-model project.")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
@@ -336,6 +432,12 @@ class WholeBookWindow(QMainWindow):
         left_layout.addWidget(QLabel("Pages"))
         self.pages = QListWidget()
         left_layout.addWidget(self.pages)
+        self.page_error = QPlainTextEdit()
+        self.page_error.setReadOnly(True)
+        self.page_error.setAccessibleName("Page processing error")
+        self.page_error.setMaximumHeight(90)
+        self.page_error.hide()
+        left_layout.addWidget(self.page_error)
         left_layout.addWidget(QLabel("Book outline"))
         self.outline = QListWidget()
         left_layout.addWidget(self.outline)
@@ -375,6 +477,7 @@ class WholeBookWindow(QMainWindow):
             formatting.addWidget(button)
         right_layout.addLayout(formatting)
         self.editor = _BookEdit()
+        self.editor.join_previous_paragraph = self.join_previous_paragraph
         self.editor.setUndoRedoEnabled(False)
         self.editor.setAcceptRichText(False)
         right_layout.addWidget(self.editor, 3)
@@ -420,6 +523,7 @@ class WholeBookWindow(QMainWindow):
         self.follow.clicked.connect(self.follow_text)
         self.editor.textChanged.connect(self.text_changed)
         self.editor.cursorPositionChanged.connect(self.cursor_changed)
+        self.editor.history_requested.connect(self.history)
         self.outline.itemClicked.connect(self.go_to_outline)
         self.outline.itemActivated.connect(self.go_to_outline)
         self.issues.itemSelectionChanged.connect(self.issue_selected)
@@ -449,6 +553,7 @@ class WholeBookWindow(QMainWindow):
         self.center_button.clicked.connect(self.center_block)
         self.scene_button.clicked.connect(self.change_scene)
         self.shortcuts = []
+        self.edit_shortcuts = []
         for sequence, action in ((QKeySequence.StandardKey.Undo, lambda: self.history(True)),
                                  (QKeySequence.StandardKey.Redo, lambda: self.history(False)),
                                  (QKeySequence.StandardKey.Bold, lambda: self.toggle_style("bold")),
@@ -456,12 +561,15 @@ class WholeBookWindow(QMainWindow):
             shortcut = QShortcut(QKeySequence(sequence), self.editor)
             shortcut.activated.connect(action)
             self.shortcuts.append(shortcut)
+            self.edit_shortcuts.append(shortcut)
         for key, action in (("A", lambda: self.decide("accepted")),
                             ("R", lambda: self.decide("rejected")), ("Space", self.select_next_issue)):
             shortcut = QShortcut(QKeySequence(key), self.issues)
             shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
             shortcut.activated.connect(action)
             self.shortcuts.append(shortcut)
+            if key != "Space":
+                self.edit_shortcuts.append(shortcut)
         self.update_controls()
 
     def error(self, title: str, message: object) -> None:
@@ -469,17 +577,20 @@ class WholeBookWindow(QMainWindow):
 
     def update_controls(self) -> None:
         ready = self.book is not None and self.projection is not None and self.worker is None
-        can_command = ready and not self.unsaved
-        self.editor.setReadOnly(not ready)
+        can_command = ready and not self.unsaved and self.spelling_worker is None
+        self.editor.setReadOnly(not ready or self.spelling_worker is not None)
         self.import_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
         self.open_button.setEnabled(self.worker is None and self.spelling_worker is None and not self.unsaved)
-        self.process_button.setEnabled(self.project is not None and self.worker is None and self.book is None)
+        self.process_button.setEnabled(self.project is not None and self.worker is None
+                                       and self.spelling_worker is None and self.book is None)
         self.metadata_button.setEnabled(self.project is not None and self.worker is None
                                         and self.spelling_worker is None and not self.unsaved)
-        self.reload_button.setEnabled(self.unsaved and self.worker is None)
-        self.recheck_button.setEnabled(can_command and self.spelling_worker is None)
-        self.export_button.setEnabled(can_command and self.spelling_worker is None)
+        self.reload_button.setEnabled(self.unsaved and self.worker is None and self.spelling_worker is None)
+        self.recheck_button.setEnabled(can_command)
+        self.export_button.setEnabled(can_command)
         self.next_issue.setEnabled(ready and bool(self.pending_issue_rows))
+        for shortcut in self.edit_shortcuts:
+            shortcut.setEnabled(can_command)
         for button in (self.dictionary_button, self.undo_button, self.redo_button, self.bold_button,
                        self.italic_button, self.part_button, self.chapter_button, self.section_button,
                        self.normal_button, self.quote_button, self.center_button, self.scene_button):
@@ -562,13 +673,19 @@ class WholeBookWindow(QMainWindow):
                 self.preflight_class, self.file_task_dialog_class = Preflight, FileTaskDialog
             inventory = core.inspect_source(source)
             dialog = self.preflight_class(inventory, self)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+            try:
+                accepted = dialog.exec() == QDialog.DialogCode.Accepted
+                first, last = dialog.first.value(), dialog.last.value()
+            finally:
+                if hasattr(dialog, "deleteLater"):
+                    dialog.deleteLater()
+                del dialog
+            if not accepted:
                 return
             name, ok = QInputDialog.getText(self, "Project name", "Project name:",
                                             text=source.name if source.is_dir() else source.stem)
             if not ok:
                 return
-            first, last = dialog.first.value(), dialog.last.value()
             if source.is_file() and source.suffix.casefold() in {".rar", ".cbr"}:
                 project = self.file_task_dialog_class(
                     lambda: core.create_project(source, inventory, first, last, name, whole_book=True), self,
@@ -624,6 +741,7 @@ class WholeBookWindow(QMainWindow):
                 or self.spelling_worker is not None):
             return
         try:
+            self.flush_pending()
             project = self.project
             book, revision = self.book, self.revision
             if any(block.protected for block in book.blocks):
@@ -717,6 +835,11 @@ class WholeBookWindow(QMainWindow):
             self.error("Export failed", exc)
 
     def load_project(self, project: Path) -> None:
+        if self.spelling_worker is not None:
+            raise ValueError("Wait for the issue recheck to finish before opening a project.")
+        if self.unsaved:
+            raise ValueError("Resolve or reload the unsaved text before opening another project.")
+        self.flush_pending()
         with core.connect(project) as db:
             model = db.execute("SELECT value FROM metadata WHERE key = 'book_document_model'").fetchone()
             name = db.execute("SELECT value FROM metadata WHERE key = 'project_name'").fetchone()
@@ -729,7 +852,11 @@ class WholeBookWindow(QMainWindow):
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book_document'"
             ).fetchone() is not None
             complete = db.execute("SELECT count(*) FROM pages WHERE status != 'complete'").fetchone()[0] == 0
+            if initialized:
+                db.execute("BEGIN IMMEDIATE")
+                ensure_history_format(db)
             book_revision = load_document(db) if initialized else None
+        switching_project = self.project != project
         self.project = project
         self.book = None
         self.projection = None
@@ -737,31 +864,53 @@ class WholeBookWindow(QMainWindow):
         self.following = True
         self.follow_timer.stop()
         self.scan_number = None
+        if switching_project or book_revision is None:
+            self.editor.clear()
+            self.image.clear()
+            self.image.setText("Source page")
+            self.scan_label.setText("No scan selected")
+            self.typing_style = None
+            self.typing_cursor = None
+            self.outline.clear()
+            blocked = self.issues.blockSignals(True)
+            try:
+                self.issues.clear()
+            finally:
+                self.issues.blockSignals(blocked)
+            self.outline_rows = []
+            self.issue_rows = []
+            self.pending_issue_rows = []
+            self.boundary_status.clear()
+            self.boundary_controls.hide()
         self.setWindowTitle(f"ScanConverter - {name['value']}")
-        self.refresh_pages()
+        failed_pages = self.refresh_pages()
         if book_revision is not None:
             self.book, self.revision = book_revision
             self.render()
         elif complete:
-            self.initialize()
+            self.initialize(failed_pages)
         else:
             self.editor.clear()
-            self.status.setText("Complete all selected pages before editing or reviewing the book.")
+            self.status.setText("Complete all selected pages before editing or reviewing the book."
+                                + (" " + _failed_page_summary(failed_pages) if failed_pages else ""))
         self.update_controls()
 
-    def initialize(self) -> None:
+    def initialize(self, failed_pages: Sequence[int] | None = None) -> None:
         if self.project is None or self.worker is not None:
             return
         try:
+            if failed_pages is None:
+                failed_pages = self.refresh_pages()
             self.book, self.revision = initialize_project(self.project)
             self.render()
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-            self.status.setText(f"Book initialization unavailable: {exc}")
+            self.status.setText(f"Book initialization unavailable: {exc}"
+                                + (" " + _failed_page_summary(failed_pages) if failed_pages else ""))
         self.update_controls()
 
-    def refresh_pages(self) -> None:
+    def refresh_pages(self) -> list[int]:
         if self.project is None:
-            return
+            return []
         with core.connect(self.project) as db:
             rows = db.execute("SELECT number, status, error FROM pages ORDER BY number").fetchall()
         previous = self.scan_number
@@ -771,6 +920,7 @@ class WholeBookWindow(QMainWindow):
         for index, row in enumerate(rows):
             item = QListWidgetItem(f"{row['number']}: {row['status']}")
             item.setData(Qt.ItemDataRole.UserRole, row["number"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, row["status"])
             if row["error"]:
                 item.setToolTip(row["error"])
             self.pages.addItem(item)
@@ -779,8 +929,10 @@ class WholeBookWindow(QMainWindow):
         if rows:
             self.pages.setCurrentRow(selected if selected >= 0 else 0)
         self.pages.blockSignals(False)
+        self.update_page_error()
         if rows and (previous is None or selected < 0):
             self.show_scan(rows[0]["number"])
+        return [row["number"] for row in rows if row["status"] == "failed"]
 
     def start_processing(self) -> None:
         if self.project is None or self.worker is not None or self.book is not None:
@@ -828,18 +980,21 @@ class WholeBookWindow(QMainWindow):
         if self.worker is not None and error == QProcess.ProcessError.FailedToStart:
             message = self.worker.errorString()
             self.worker = None
-            self.status.setText(f"Processing could not start: {message}")
+            failed_pages = self.refresh_pages()
+            self.status.setText(f"Processing could not start: {message}"
+                                + (" " + _failed_page_summary(failed_pages) if failed_pages else ""))
             self.update_controls()
 
     def worker_finished(self, exit_code: int, _: QProcess.ExitStatus) -> None:
         self.worker_output()
         self.read_stderr()
         self.worker = None
-        self.refresh_pages()
+        failed_pages = self.refresh_pages()
         if exit_code:
-            self.status.setText(f"Processing stopped: {self.worker_error or self.worker_stderr or exit_code}")
+            self.status.setText(f"Processing stopped: {self.worker_error or self.worker_stderr or exit_code}"
+                                + (" " + _failed_page_summary(failed_pages) if failed_pages else ""))
         else:
-            self.initialize()
+            self.initialize(failed_pages)
         self.update_controls()
 
     def render(self, selection: tuple[int, int] | None = None) -> None:
@@ -851,6 +1006,9 @@ class WholeBookWindow(QMainWindow):
         self.typing_cursor = None
         self.rendering = True
         self.editor.blockSignals(True)
+        document = self.editor.document()
+        layout_enabled = document.isLayoutEnabled()
+        document.setLayoutEnabled(False)
         try:
             self.editor.setCurrentCharFormat(QTextCharFormat())
             self.editor.setPlainText(projection.text)
@@ -869,8 +1027,8 @@ class WholeBookWindow(QMainWindow):
                 if not run.bold and not run.italic:
                     continue
                 cursor = QTextCursor(self.editor.document())
-                cursor.setPosition(projection.qt[projection.to_display[start]])
-                cursor.setPosition(projection.qt[projection.to_display[offset]], QTextCursor.MoveMode.KeepAnchor)
+                cursor.setPosition(projection.qt[projection.display_position(start)])
+                cursor.setPosition(projection.qt[projection.display_position(offset)], QTextCursor.MoveMode.KeepAnchor)
                 fmt = QTextCharFormat()
                 fmt.setFontWeight(QFont.Weight.Bold if run.bold else QFont.Weight.Normal)
                 fmt.setFontItalic(run.italic)
@@ -880,8 +1038,8 @@ class WholeBookWindow(QMainWindow):
                 if not level and block.kind != "quote" and not block.centered:
                     continue
                 cursor = QTextCursor(self.editor.document())
-                cursor.setPosition(projection.qt[projection.to_display[block.start]])
-                cursor.setPosition(projection.qt[projection.to_display[block.end]], QTextCursor.MoveMode.KeepAnchor)
+                cursor.setPosition(projection.qt[projection.display_position(block.start)])
+                cursor.setPosition(projection.qt[projection.display_position(block.end)], QTextCursor.MoveMode.KeepAnchor)
                 fmt = QTextBlockFormat()
                 fmt.setHeadingLevel(level or 0)
                 fmt.setAlignment(Qt.AlignmentFlag.AlignHCenter if block.centered else Qt.AlignmentFlag.AlignLeft)
@@ -902,27 +1060,186 @@ class WholeBookWindow(QMainWindow):
                         raise ValueError("The editor font size cannot be determined.")
                     cursor.mergeCharFormat(heading)
             # Formatting a freshly replaced large document can leave Qt's lazy layout stale.
-            document = self.editor.document()
             document.markContentsDirty(0, document.characterCount())
             if selection is not None:
                 anchor, position = selection
                 cursor = QTextCursor(self.editor.document())
-                cursor.setPosition(projection.qt[projection.to_display[min(anchor, len(self.book.text))]])
-                cursor.setPosition(projection.qt[projection.to_display[min(position, len(self.book.text))]],
+                cursor.setPosition(projection.qt[projection.display_position(min(anchor, len(self.book.text)))])
+                cursor.setPosition(projection.qt[projection.display_position(min(position, len(self.book.text)))],
                                    QTextCursor.MoveMode.KeepAnchor)
                 self.editor.setTextCursor(cursor)
             self.projection = projection
+        finally:
+            document.setLayoutEnabled(layout_enabled)
+            self.editor.blockSignals(False)
+            self.rendering = False
+            if self.projection is None:
+                self.update_controls()
+        self.finish_render()
+
+    def finish_render(self) -> None:
+        self.unsaved = False
+        self.status.setText("Saving changes..." if self.pending_base is not None
+                            else f"Saved. Revision {self.revision}.")
+        self.refresh_book_lists()
+        if self.following:
+            self.follow_timer.start()
+        self.update_controls()
+
+    def update_rendered_styles(self, previous: BookText, selection: tuple[int, int]) -> bool:
+        book, projection = self.book, self.projection
+        if book is None or projection is None or previous.blocks != book.blocks or previous.text != book.text:
+            return False
+
+        changes = []
+        old_index = new_index = old_start = new_start = 0
+        while old_index < len(previous.runs) and new_index < len(book.runs):
+            old, new = previous.runs[old_index], book.runs[new_index]
+            old_end, new_end = old_start + len(old.text), new_start + len(new.text)
+            start, end = max(old_start, new_start), min(old_end, new_end)
+            if (old.bold, old.italic) != (new.bold, new.italic):
+                if changes and changes[-1][1:] == (start, new.bold, new.italic):
+                    changes[-1] = (changes[-1][0], end, new.bold, new.italic)
+                else:
+                    changes.append((start, end, new.bold, new.italic))
+            if old_end == end:
+                old_index += 1
+                old_start = end
+            if new_end == end:
+                new_index += 1
+                new_start = end
+
+        self.typing_style = None
+        self.typing_cursor = None
+        self.rendering = True
+        self.editor.blockSignals(True)
+        try:
+            headings = [block for block in book.blocks if heading_level(block.kind)]
+            for start, end, bold, italic in changes:
+                cursor = QTextCursor(self.editor.document())
+                cursor.setPosition(projection.qt[projection.display_position(start)])
+                cursor.setPosition(projection.qt[projection.display_position(end)], QTextCursor.MoveMode.KeepAnchor)
+                fmt = QTextCharFormat()
+                fmt.setFontWeight(QFont.Weight.Bold if bold else QFont.Weight.Normal)
+                fmt.setFontItalic(italic)
+                cursor.mergeCharFormat(fmt)
+                if not bold:
+                    heading = QTextCharFormat()
+                    heading.setFontWeight(QFont.Weight.Bold)
+                    for block in headings:
+                        if start < block.end and block.start < end:
+                            cursor.setPosition(projection.qt[projection.display_position(max(start, block.start))])
+                            cursor.setPosition(projection.qt[projection.display_position(min(end, block.end))],
+                                               QTextCursor.MoveMode.KeepAnchor)
+                            cursor.mergeCharFormat(heading)
+            anchor, position = selection
+            cursor = QTextCursor(self.editor.document())
+            cursor.setPosition(projection.qt[projection.display_position(min(anchor, len(book.text)))])
+            cursor.setPosition(projection.qt[projection.display_position(min(position, len(book.text)))],
+                               QTextCursor.MoveMode.KeepAnchor)
+            self.editor.setTextCursor(cursor)
+        finally:
+            self.editor.blockSignals(False)
+            self.rendering = False
+        self.finish_render()
+        return True
+
+    def update_rendered_text(self, previous: BookText, selection: tuple[int, int]) -> bool:
+        book, projection = self.book, self.projection
+        if book is None or projection is None or len(previous.blocks) != len(book.blocks):
+            return False
+        old_text, new_text = previous.text, book.text
+        start, old_end, new_end = _changed_span(old_text, new_text)
+        if old_text == new_text or "\n" in old_text[start:old_end] or "\n" in new_text[start:new_end]:
+            return False
+        matches = [index for index, block in enumerate(previous.blocks)
+                   if block.kind != "scene_break" and block.start <= start <= old_end <= block.end]
+        if len(matches) != 1:
+            return False
+        index = matches[0]
+        block = previous.blocks[index]
+        delta = new_end - old_end
+        for position, (old, new) in enumerate(zip(previous.blocks, book.blocks)):
+            shift = delta if position > index else 0
+            expected_end = old.end + (delta if position >= index else 0)
+            if ((old.id, old.kind, old.centered, old.start + shift, expected_end)
+                    != (new.id, new.kind, new.centered, new.start, new.end)):
+                return False
+
+        # Include an existing character so Qt can preserve the insertion's or deletion's uniform format.
+        if start == old_end or start == new_end:
+            if start > block.start:
+                start -= 1
+            elif old_end < block.end:
+                old_end += 1
+                new_end += 1
+            else:
+                return False
+        if any(start < scene <= old_end for scene in projection.scenes):
+            return False
+
+        def styles(document: BookText, first: int, last: int) -> list[tuple[int, bool, bool]]:
+            result: list[tuple[int, bool, bool]] = []
+            offset = 0
+            for run in document.runs:
+                end = offset + len(run.text)
+                length = min(last, end) - max(first, offset)
+                if length > 0:
+                    if result and result[-1][1:] == (run.bold, run.italic):
+                        count, bold, italic = result[-1]
+                        result[-1] = (count + length, bold, italic)
+                    else:
+                        result.append((length, run.bold, run.italic))
+                if end >= last:
+                    break
+                offset = end
+            return result
+
+        def shared(old_runs: tuple, new_runs: tuple, length: int) -> bool:
+            # Identical run objects covering the range guarantee identical styles without a full scan.
+            covered = index = 0
+            limit = min(len(old_runs), len(new_runs))
+            while covered < length and index < limit and old_runs[index] is new_runs[index]:
+                covered += len(old_runs[index].text)
+                index += 1
+            return covered >= length
+
+        old_style = styles(previous, start, old_end)
+        new_style = styles(book, start, new_end)
+        if (len(old_style) != 1 or len(new_style) != 1 or old_style[0][1:] != new_style[0][1:]
+                or not (shared(previous.runs, book.runs, start)
+                        or styles(previous, 0, start) == styles(book, 0, start))
+                or not (shared(previous.runs[::-1], book.runs[::-1], len(old_text) - old_end)
+                        or styles(previous, old_end, len(old_text)) == styles(book, new_end, len(new_text)))):
+            return False
+
+        updated_projection = _Projection(book)
+        self.typing_style = None
+        self.typing_cursor = None
+        self.rendering = True
+        self.editor.blockSignals(True)
+        try:
+            cursor = QTextCursor(self.editor.document())
+            cursor.setPosition(projection.qt[projection.display_position(start)])
+            cursor.setPosition(projection.qt[projection.display_position(old_end)], QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(new_text[start:new_end], cursor.charFormat())
+            if self.editor.toPlainText() != updated_projection.text:
+                self.projection = None
+                self.editor.setReadOnly(True)
+                raise ValueError("Qt cannot faithfully display this document; editing is unavailable.")
+            self.projection = updated_projection
+            anchor, position = selection
+            cursor.setPosition(updated_projection.qt[updated_projection.display_position(min(anchor, len(new_text)))])
+            cursor.setPosition(updated_projection.qt[updated_projection.display_position(min(position, len(new_text)))],
+                               QTextCursor.MoveMode.KeepAnchor)
+            self.editor.setTextCursor(cursor)
         finally:
             self.editor.blockSignals(False)
             self.rendering = False
             if self.projection is None:
                 self.update_controls()
-        self.unsaved = False
-        self.status.setText(f"Saved. Revision {self.revision}.")
-        self.refresh_book_lists()
-        if self.following:
-            self.follow_timer.start()
-        self.update_controls()
+        self.finish_render()
+        return True
 
     def selection(self) -> tuple[int, int]:
         if self.projection is None:
@@ -930,34 +1247,107 @@ class WholeBookWindow(QMainWindow):
         cursor = self.editor.textCursor()
         return self.projection.selection(cursor.selectionStart(), cursor.selectionEnd())
 
+    def join_previous_paragraph(self) -> bool:
+        book, projection = self.book, self.projection
+        if book is None or projection is None or self.unsaved:
+            return False
+        cursor = self.editor.textCursor()
+        try:
+            position, _ = projection.selection(cursor.position(), cursor.position())
+        except ValueError:
+            return False
+        index = bisect_left(book.blocks, position, key=lambda block: block.start)
+        if index == 0 or index >= len(book.blocks) or book.blocks[index].start != position:
+            return False
+        left, right = book.blocks[index - 1:index + 1]
+        if book.text[left.end:right.start] != "\n\n":
+            return False
+        separator = (" " if left.end > left.start and right.start < right.end
+                     and not book.text[left.end - 1].isspace() and not book.text[right.start].isspace() else "")
+        try:
+            bold, italic = self.typing_style or self.style_at(left.end)
+            replace_text(book, left.end, right.start, separator, bold=bold, italic=italic)
+        except ValueError as exc:
+            self.status.setText(f"Cannot join paragraphs: {exc}")
+            return True
+        cursor.setPosition(projection.qt[projection.display_position(left.end)])
+        fmt = cursor.charFormat()
+        fmt.setFontWeight(QFont.Weight.Bold if bold or heading_level(left.kind) else QFont.Weight.Normal)
+        fmt.setFontItalic(italic)
+        cursor.setPosition(projection.qt[projection.display_position(right.start)], QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(separator, fmt)
+        self.editor.setTextCursor(cursor)
+        return True
+
     def text_changed(self) -> None:
         if self.rendering or self.book is None or self.projection is None:
             return
         old, new = self.projection.text, self.editor.toPlainText()
         if old == new:
             self.unsaved = False
+            if self.pending_base is not None:
+                self.status.setText("Saving changes...")
+                self.save_timer.start()
+            else:
+                self.status.setText(f"Saved. Revision {self.revision}.")
             self.update_controls()
             return
         prefix, old_end, new_end = _changed_span(old, new)
         try:
             start, end = self.projection.selection(self.projection.qt[prefix], self.projection.qt[old_end])
+            inserted = new[prefix:new_end]
+            block_index = (bisect_right(self.book.blocks, start, key=lambda block: block.start)
+                           if start == end and inserted else 0)
+            if (0 < block_index < len(self.book.blocks)
+                    and self.book.blocks[block_index - 1].end < start < self.book.blocks[block_index].start
+                    and self.book.text[self.book.blocks[block_index - 1].end:
+                                       self.book.blocks[block_index].start] == "\n\n"):
+                replacement = "\n" + inserted + "\n"
+                caret = start + 1 + len(inserted)
+                bold, italic = self.typing_style or self.inserted_style(start, self.projection.qt[prefix], inserted)
+                changed = replace_text(self.book, start, start, replacement, bold=bold, italic=italic)
+                projected = _Projection(changed)
+                expected = old[:prefix - 1] + "\n\n" + inserted + old[prefix - 1:]
+                if projected.text != expected:
+                    raise ValueError("This edit cannot be represented without changing structure.")
+                typing_style = self.typing_style
+                vertical_scroll = self.editor.verticalScrollBar().value()
+                horizontal_scroll = self.editor.horizontalScrollBar().value()
+                self.save(changed)
+                try:
+                    self.render((caret, caret))
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    self.unsaved = True
+                    self.status.setText(f"The change was saved, but could not be displayed: {exc} "
+                                        "Reload the saved book.")
+                    self.update_controls()
+                    return
+                self.typing_style = typing_style
+                if typing_style is not None:
+                    self.typing_cursor = self.editor.textCursor().position()
+                self.editor.verticalScrollBar().setValue(vertical_scroll)
+                self.editor.horizontalScrollBar().setValue(horizontal_scroll)
+                return
             refresh_heading_layout = (
                 ("\n\n" in old[prefix:old_end] or "\n\n" in new[prefix:new_end])
                 and any(heading_level(block.kind) and block.start <= end and start <= block.end + 2
                         for block in self.book.blocks)
             )
-            bold, italic = self.typing_style or self.style_at(start)
+            bold, italic = self.typing_style or self.inserted_style(start, self.projection.qt[prefix], inserted)
             changed = replace_text(self.book, start, end, new[prefix:new_end], bold=bold, italic=italic)
             projected = _Projection(changed)
             if projected.text != new:
                 raise ValueError("This edit cannot be represented without changing structure.")
-            self.save(changed)
+            if self.pending_base is None:
+                self.pending_base = self.book
+            self.book = changed
+            self.save_timer.start()
             self.projection = projected
             if self.typing_style is not None:
                 self.typing_cursor = projected.qt[new_end]
             self.unsaved = False
-            self.status.setText(f"Saved. Revision {self.revision}.")
-            self.refresh_book_lists()
+            self.status.setText("Saving changes...")
+            self.lists_timer.start()
             if refresh_heading_layout:
                 QTimer.singleShot(0, self.refresh_heading_layout)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -973,6 +1363,20 @@ class WholeBookWindow(QMainWindow):
         except ValueError as exc:
             self.error("Cannot refresh heading formatting", exc)
 
+    def inserted_style(self, start: int, qt_start: int, inserted: str) -> tuple[bool, bool]:
+        # Qt picks the inserted text's format itself (e.g. from the following character at a
+        # block start), so store what the editor actually displays.
+        newlines = len(inserted) - len(inserted.lstrip("\n"))
+        if newlines == len(inserted):
+            return self.style_at(start)
+        cursor = QTextCursor(self.editor.document())
+        cursor.setPosition(qt_start + newlines)
+        cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor)
+        fmt = cursor.charFormat()
+        # Headings always display bold, so the stored weight cannot be read from the editor.
+        bold = self.style_at(start)[0] if cursor.blockFormat().headingLevel() else fmt.font().bold()
+        return bold, fmt.fontItalic()
+
     def style_at(self, position: int, *, prefer_previous: bool = True) -> tuple[bool, bool]:
         if self.book is None:
             return False, False
@@ -983,9 +1387,44 @@ class WholeBookWindow(QMainWindow):
             offset += len(run.text)
         return False, False
 
+    def flush_pending(self) -> None:
+        if self.pending_base is None:
+            return
+        try:
+            if self.project is None or self.book is None:
+                raise ValueError("The book is not ready.")
+            with core.connect(self.project) as db:
+                db.execute("BEGIN IMMEDIATE")
+                revision = save_document(db, self.revision, self.book, expected_book=self.pending_base)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.save_timer.stop()
+            self.unsaved = True
+            self.status.setText(f"Unsaved text: {exc} Correct it or reload the saved book; the buffer is retained.")
+            self.update_controls()
+            raise
+        self.revision = revision
+        self.pending_base = None
+        self.save_timer.stop()
+        if self.unsaved and self.projection is not None and self.editor.toPlainText() == self.projection.text:
+            self.unsaved = False
+            self.status.setText(f"Saved. Revision {self.revision}.")
+            self.update_controls()
+
+    def save_pending(self) -> None:
+        try:
+            self.flush_pending()
+            if not self.unsaved:
+                self.status.setText(f"Saved. Revision {self.revision}.")
+        except (OSError, ValueError, sqlite3.Error):
+            return
+        self.update_controls()
+
     def save(self, changed: BookText) -> None:
         if self.project is None or self.book is None:
             raise ValueError("The book is not ready.")
+        if self.spelling_worker is not None:
+            raise ValueError("Wait for the issue recheck to finish before changing the book.")
+        self.flush_pending()
         with core.connect(self.project) as db:
             db.execute("BEGIN IMMEDIATE")
             revision = save_document(db, self.revision, changed, expected_book=self.book)
@@ -997,33 +1436,69 @@ class WholeBookWindow(QMainWindow):
         if selection is None and self.projection is not None:
             # Redrawing replaces the Qt document; keep the reader's place unless told otherwise.
             selection = self.selection()
+        previous = self.book
         self.save(changed)
         try:
-            self.render(selection)
+            if (previous is None or selection is None
+                    or not (self.update_rendered_styles(previous, selection)
+                            or self.update_rendered_text(previous, selection))):
+                self.render(selection)
         except ValueError as exc:
             raise ValueError(f"The change was saved, but the book could not be displayed: {exc}") from exc
 
     def history(self, undo: bool) -> None:
-        if self.project is None or self.book is None or self.unsaved:
+        if self.project is None or self.book is None or self.unsaved or self.spelling_worker is not None:
             return
         try:
+            self.flush_pending()
+            previous_text = self.book.text
+            selection = None
+            if self.projection is not None:
+                cursor = self.editor.textCursor()
+                selection = tuple(
+                    self.projection.model_position(self.projection.python_position(position))
+                    for position in (cursor.anchor(), cursor.position())
+                )
+            vertical_scroll = self.editor.verticalScrollBar().value()
+            horizontal_scroll = self.editor.horizontalScrollBar().value()
             with core.connect(self.project) as db:
                 db.execute("BEGIN IMMEDIATE")
-                book, revision = move_history(db, self.revision, undo=undo)
+                book, revision = move_history(db, self.revision, undo=undo, current=self.book)
+            previous = self.book
+            if selection is not None:
+                start, old_end, new_end = _changed_span(previous_text, book.text)
+
+                def remap(position: int) -> int:
+                    if position < start:
+                        return position
+                    if position >= old_end:
+                        return position + new_end - old_end
+                    return start + min(position - start, new_end - start)
+
+                selection = (remap(selection[0]), remap(selection[1]))
             self.book, self.revision = book, revision
-            self.render()
+            # Local undo/redo updates the displayed text in place; structural changes redraw.
+            if (selection is None
+                    or not (self.update_rendered_styles(previous, selection)
+                            or self.update_rendered_text(previous, selection))):
+                self.render(selection)
+            self.editor.verticalScrollBar().setValue(vertical_scroll)
+            self.editor.horizontalScrollBar().setValue(horizontal_scroll)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Cannot undo" if undo else "Cannot redo", exc)
 
     def reload_saved(self) -> None:
-        if self.project is None or not self.unsaved:
+        if self.project is None or not self.unsaved or self.spelling_worker is not None:
             return
         if QMessageBox.question(self, "Discard unsaved text?", "Reload the saved book and discard this buffer?") \
                 != QMessageBox.StandardButton.Yes:
             return
         try:
             with core.connect(self.project) as db:
-                self.book, self.revision = load_document(db)
+                book, revision = load_document(db)
+            self.save_timer.stop()
+            self.pending_base = None
+            self.book, self.revision = book, revision
             self.render()
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Cannot reload book", exc)
@@ -1038,7 +1513,7 @@ class WholeBookWindow(QMainWindow):
         return block
 
     def toggle_style(self, kind: str) -> None:
-        if self.book is None or self.unsaved:
+        if self.book is None or self.unsaved or self.spelling_worker is not None:
             return
         try:
             start, end = self.selection()
@@ -1098,31 +1573,51 @@ class WholeBookWindow(QMainWindow):
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error("Cannot change scene break", exc)
 
+    def refresh_deferred_lists(self) -> None:
+        self.refresh_book_lists()
+        self.update_controls()
+
+    def ensure_book_lists(self) -> None:
+        if self.lists_timer.isActive():
+            self.refresh_book_lists()
+
     def refresh_book_lists(self) -> None:
+        self.lists_timer.stop()
         book = self.book
         if book is None:
             return
-        self.outline.clear()
-        for block in self.book.blocks:
-            if block.kind in ("part", "chapter", "section"):
-                item = QListWidgetItem(f"{block.kind.title()}: {self.book.text[block.start:block.end]}")
-                item.setData(Qt.ItemDataRole.UserRole, block.start)
+        text = book.text
+        outline_rows = [(block.id, f"{block.kind.title()}: {text[block.start:block.end]}", block.start)
+                        for block in book.blocks if block.kind in ("part", "chapter", "section")]
+        if [row[0] for row in outline_rows] != [row[0] for row in self.outline_rows]:
+            self.outline.clear()
+            for _, label, position in outline_rows:
+                item = QListWidgetItem(label)
+                item.setData(Qt.ItemDataRole.UserRole, position)
                 self.outline.addItem(item)
-        selected = self.issues.currentItem()
-        selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
-        self.issues.blockSignals(True)
-        self.issues.clear()
-        self.pending_issue_rows.clear()
-        approved = {dictionary_key(word) for word in self.book.dictionary}
+        else:
+            for index, (old, new) in enumerate(zip(self.outline_rows, outline_rows)):
+                if old[1] != new[1]:
+                    self.outline.item(index).setText(new[1])
+                if old[2] != new[2]:
+                    self.outline.item(index).setData(Qt.ItemDataRole.UserRole, new[2])
+        self.outline_rows = outline_rows
+
+        approved = {dictionary_key(word) for word in book.dictionary}
+        boundaries: dict[str, tuple[int | None, int | None, str]] = {}
+
         def issue_position(review: Review) -> tuple[bool, int]:
             position = review.start
             if review.kind == "boundary":
                 try:
-                    position, _ = paragraph_boundary_range(book, review)
-                except ValueError:
+                    position, end = paragraph_boundary_range(book, review)
+                    boundaries[review.id] = (position, end, "")
+                except ValueError as exc:
                     position = None
+                    boundaries[review.id] = (None, None, str(exc))
             return position is None, position if position is not None else 0
 
+        issue_rows = []
         for review in sorted(book.reviews, key=issue_position):
             if review.status == "accepted" and review.kind == "unsupported":
                 continue
@@ -1149,8 +1644,9 @@ class WholeBookWindow(QMainWindow):
             if review.kind == "boundary":
                 try:
                     left, right = boundary_pages(review)
-                    start, end = paragraph_boundary_range(self.book, review)
-                    text = self.book.text
+                    start, end, error = boundaries[review.id]
+                    if start is None or end is None:
+                        raise ValueError(error)
                     preview = f"{text[max(0, start - 45):start]} | {text[end:end + 45]}"
                     decision = f" ({review.replacement})" if review.status == "accepted" else ""
                     description = f"[Pages {left}-{right}]{decision} {' '.join(preview.split())}"
@@ -1158,21 +1654,40 @@ class WholeBookWindow(QMainWindow):
                 except ValueError as exc:
                     reason = str(exc)
             suffix = " (unmapped)" if not mapped else ""
-            item = QListWidgetItem(f"[{review.status}] {review.kind}: {description}{suffix}")
+            label = f"[{review.status}] {review.kind}: {description}{suffix}"
+            tooltip = ""
             if review.kind == "boundary":
                 explanation = reason or dict(review.details).get("reason", "")
-                item.setToolTip(review.original + (f"\n{explanation}" if explanation else ""))
+                tooltip = review.original + (f"\n{explanation}" if explanation else "")
             if review.kind == "unsupported":
-                text = review.original[:1000] + ("..." if len(review.original) > 1000 else "")
+                original = review.original[:1000] + ("..." if len(review.original) > 1000 else "")
                 heading = f"{location} - {reason}" if location else reason
-                item.setToolTip(f"<p>{html.escape(heading)}</p><p>{html.escape(text).replace(chr(10), '<br>')}</p>")
-            item.setData(Qt.ItemDataRole.UserRole, review.id)
-            if review.status == "pending":
-                self.pending_issue_rows.append(self.issues.count())
-            self.issues.addItem(item)
-            if review.id == selected_id:
-                self.issues.setCurrentItem(item)
-        self.issues.blockSignals(False)
+                tooltip = f"<p>{html.escape(heading)}</p><p>{html.escape(original).replace(chr(10), '<br>')}</p>"
+            issue_rows.append((review.id, label, tooltip, review.status == "pending"))
+
+        if [row[0] for row in issue_rows] != [row[0] for row in self.issue_rows]:
+            selected = self.issues.currentItem()
+            selected_id = selected.data(Qt.ItemDataRole.UserRole) if selected else None
+            blocked = self.issues.blockSignals(True)
+            try:
+                self.issues.clear()
+                for identifier, label, tooltip, _ in issue_rows:
+                    item = QListWidgetItem(label)
+                    item.setData(Qt.ItemDataRole.UserRole, identifier)
+                    item.setToolTip(tooltip)
+                    self.issues.addItem(item)
+                    if identifier == selected_id:
+                        self.issues.setCurrentItem(item)
+            finally:
+                self.issues.blockSignals(blocked)
+        else:
+            for index, (old, new) in enumerate(zip(self.issue_rows, issue_rows)):
+                if old[1] != new[1]:
+                    self.issues.item(index).setText(new[1])
+                if old[2] != new[2]:
+                    self.issues.item(index).setToolTip(new[2])
+        self.issue_rows = issue_rows
+        self.pending_issue_rows = [index for index, row in enumerate(issue_rows) if row[3]]
 
     def current_issue(self) -> Review | None:
         item = self.issues.currentItem()
@@ -1215,6 +1730,7 @@ class WholeBookWindow(QMainWindow):
         self.update_controls()
 
     def select_next_issue(self) -> None:
+        self.ensure_book_lists()
         if self.pending_issue_rows:
             index = bisect_right(self.pending_issue_rows, self.issues.currentRow())
             row = self.pending_issue_rows[index % len(self.pending_issue_rows)]
@@ -1224,6 +1740,15 @@ class WholeBookWindow(QMainWindow):
                 self.issues.setCurrentRow(row)
 
     def go_to_outline(self, item: QListWidgetItem) -> None:
+        row = self.outline.row(item)
+        if self.lists_timer.isActive() and 0 <= row < len(self.outline_rows):
+            # Typing since the last refresh may have moved the heading; look it up in the current book.
+            identifier = self.outline_rows[row][0]
+            self.ensure_book_lists()
+            block = next((block for block in self.book.blocks if block.id == identifier), None) if self.book else None
+            if block is not None:
+                self.go_to_range(block.start, block.start)
+            return
         position = item.data(Qt.ItemDataRole.UserRole)
         self.go_to_range(position, position)
 
@@ -1231,8 +1756,8 @@ class WholeBookWindow(QMainWindow):
         if self.projection is None:
             return
         cursor = self.editor.textCursor()
-        cursor.setPosition(self.projection.qt[self.projection.to_display[start]])
-        cursor.setPosition(self.projection.qt[self.projection.to_display[end]], QTextCursor.MoveMode.KeepAnchor)
+        cursor.setPosition(self.projection.qt[self.projection.display_position(start)])
+        cursor.setPosition(self.projection.qt[self.projection.display_position(end)], QTextCursor.MoveMode.KeepAnchor)
         self.editor.setTextCursor(cursor)
         self.editor.ensureCursorVisible()
 
@@ -1297,6 +1822,7 @@ class WholeBookWindow(QMainWindow):
                 self.error("Cannot set correction", exc)
 
     def mark_word_correct(self) -> None:
+        self.ensure_book_lists()
         review = self.current_issue()
         if self.book is None or review is None or self.unsaved:
             return
@@ -1328,14 +1854,24 @@ class WholeBookWindow(QMainWindow):
                 self.error("Cannot save dictionary", exc)
 
     def start_recheck(self) -> None:
-        if self.book is None or self.unsaved or self.spelling_worker is not None:
+        if (self.book is None or self.projection is None or self.unsaved or self.worker is not None
+                or self.spelling_worker is not None):
             return
-        worker = _SpellingThread(self.book, self.revision, self)
+        try:
+            self.flush_pending()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.unsaved = True
+            self.status.setText(f"Unsaved text: {exc} Reload the saved book; the buffer is retained.")
+            self.update_controls()
+            return
+        if self.project is None:
+            return
+        worker = _ReviewThread(self.project, self.book, self.revision, self)
         self.spelling_worker = worker
         worker.finished.connect(self.finish_recheck)
-        worker.start()
-        self.status.setText("Rechecking the saved book with local LanguageTool...")
+        self.status.setText("Rechecking the saved book and OCR evidence; editing and review actions are disabled.")
         self.update_controls()
+        worker.start()
 
     def finish_recheck(self) -> None:
         worker = self.spelling_worker
@@ -1343,19 +1879,22 @@ class WholeBookWindow(QMainWindow):
             return
         self.spelling_worker = None
         if worker.result is None:
-            self.status.setText(f"Spelling recheck failed: {worker.error or 'No result was returned.'}")
+            self.status.setText(f"Issue recheck failed: {worker.error or 'No result was returned.'}")
         elif self.unsaved or self.revision != worker.revision or self.book != worker.book:
-            self.status.setText("The book changed during spelling recheck; results were discarded.")
+            self.status.setText("The book changed during issue recheck; results were discarded.")
         else:
             try:
                 old_ids = {review.id for review in worker.book.reviews}
                 new_ids = {review.id for review in worker.result.reviews}
                 self.command(worker.result)
-                self.status.setText(f"Spelling recheck complete; "
+                protected = sum(block.protected for block in worker.result.blocks)
+                self.status.setText(f"Issue recheck complete; "
                                     f"{len(new_ids - old_ids)} new findings; "
-                                    f"{len(old_ids - new_ids)} obsolete issues removed.")
+                                    f"{len(old_ids - new_ids)} obsolete issues removed."
+                                    + (f" {protected} protected block(s) were not spellchecked."
+                                       if protected else ""))
             except (OSError, ValueError, sqlite3.Error) as exc:
-                self.status.setText(f"Spelling recheck could not be saved: {exc}")
+                self.status.setText(f"Issue recheck could not be saved: {exc}")
         worker.deleteLater()
         self.update_controls()
 
@@ -1413,10 +1952,21 @@ class WholeBookWindow(QMainWindow):
             self.scan_label.setText(str(exc))
 
     def page_selected(self, current: QListWidgetItem | None, _: QListWidgetItem | None) -> None:
+        self.update_page_error()
         if current is not None:
             self.following = False
             self.follow_timer.stop()
             self.show_scan(current.data(Qt.ItemDataRole.UserRole))
+
+    def update_page_error(self) -> None:
+        item = self.pages.currentItem()
+        if item is None or item.data(Qt.ItemDataRole.UserRole + 1) != "failed":
+            self.page_error.clear()
+            self.page_error.hide()
+            return
+        message = item.toolTip() or "No error details were saved."
+        self.page_error.setPlainText(f"Page {item.data(Qt.ItemDataRole.UserRole)}: {message}")
+        self.page_error.show()
 
     def show_scan(self, number: int) -> None:
         if self.project is None:
@@ -1444,6 +1994,7 @@ class WholeBookWindow(QMainWindow):
                     self.pages.setCurrentRow(index)
                     break
             self.pages.blockSignals(False)
+            self.update_page_error()
         except (OSError, ValueError, sqlite3.Error, zipfile.BadZipFile) as exc:
             self.image.setText(f"Could not display source page: {exc}")
 
@@ -1461,9 +2012,15 @@ class WholeBookWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self.spelling_worker is not None:
-            QMessageBox.warning(self, "Spelling recheck running", "Wait for the local spelling recheck to finish.")
+            QMessageBox.warning(self, "Issue recheck running", "Wait for the local issue recheck to finish.")
             event.ignore()
             return
+        try:
+            self.flush_pending()
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.unsaved = True
+            self.status.setText(f"Unsaved text: {exc} The buffer is retained.")
+            self.update_controls()
         if self.unsaved and QMessageBox.question(
             self, "Discard unsaved text?", "Discard the unsaved editor buffer and close?"
         ) != QMessageBox.StandardButton.Yes:

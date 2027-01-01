@@ -58,6 +58,17 @@ class PublicationMetadataTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT number FROM pages").fetchone()[0], 7)
             self.assertEqual(load_metadata(db)[0].title, "A book")
 
+    def test_sixteen_bit_grayscale_cover_preview_is_scaled_not_clipped(self):
+        source = self.project / "cover16.png"
+        gradient = Image.new("I;16", (256, 4))
+        gradient.putdata([x * 257 for x in range(256)] * 4)
+        gradient.save(source)
+        cover = read_cover(source)
+        with Image.open(io.BytesIO(cover.thumbnail)) as preview:
+            values = [pixel[0] for pixel in preview.convert("RGBA").getdata()]
+        self.assertLess(min(values), 10)
+        self.assertLess(sum(value == 255 for value in values) / len(values), 0.05)
+
     def test_conflicting_save_does_not_replace_other_window_changes(self):
         first = PublicationMetadata(title="First")
         second = PublicationMetadata(title="Second")

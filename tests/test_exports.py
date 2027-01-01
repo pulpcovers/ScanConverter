@@ -95,6 +95,55 @@ class WholeBookExportTests(unittest.TestCase):
         parsed.feed(rendered)
         self.assertEqual(parsed.content, book.text)
 
+    def test_markdown_block_starts_and_tildes_stay_literal_text(self):
+        class BlockText(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.blocks: list[str] = []
+                self.current: list[str] | None = None
+                self.tags: list[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag in ("p", "h2"):
+                    self.current = []
+                elif tag == "br" and self.current is not None:
+                    self.current.append("\n")
+                else:
+                    self.tags.append(tag)
+
+            def handle_endtag(self, tag):
+                if tag in ("p", "h2"):
+                    self.blocks.append("".join(self.current))
+                    self.current = None
+
+            def handle_data(self, data):
+                if self.current is not None:
+                    self.current.append(data)
+
+        starts = ("~~~ ornament ~~~", "```", "~~struck~~", "x^2^", "| a | b |", "# not", "> not",
+                  "- not", "+ not", "* not", "1. not", "1) not", "***", "___", "===", "<div>",
+                  "    indented", "line\n~~~", "line\n===", "line\n| --- |", "line\n    code")
+        parsers = [MarkdownIt("commonmark", {"html": True}),
+                   MarkdownIt("gfm-like", {"html": True}).disable("linkify")]
+        for kind in ("paragraph", "quote", "chapter"):
+            for start in starts:
+                texts = (start, "Chapter text continues here.")
+                runs, blocks, offset = [], [], 0
+                for index, (text, block_kind) in enumerate(zip(texts, (kind, "paragraph"))):
+                    if index:
+                        runs.append(TextRun("\n\n"))
+                        offset += 2
+                    runs.append(TextRun(text))
+                    blocks.append(Block(str(index), block_kind, offset, offset + len(text)))
+                    offset += len(text)
+                markdown = book_exports._markdown(BookText(tuple(runs), (), tuple(blocks)))
+                for parser in parsers:
+                    with self.subTest(kind=kind, start=start, preset=parser is parsers[1]):
+                        parsed = BlockText()
+                        parsed.feed(parser.render(markdown))
+                        self.assertEqual(parsed.blocks, list(texts))
+                        self.assertEqual([tag for tag in parsed.tags if tag != "blockquote"], [])
+
     def test_real_docx_and_odt_preserve_text_styles_centering_and_empty_blocks(self):
         book = self.book()
         for format in ("docx", "odt"):

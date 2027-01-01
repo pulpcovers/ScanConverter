@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from core import MAX_PAGE_BYTES, MAX_PIXELS
+from core import MAX_PAGE_BYTES, MAX_PIXELS, eight_bit
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ def _cover_from_bytes(data: bytes, name: str) -> CoverImage:
             image.load()
             width, height = image.size
             image.thumbnail((220, 220))
-            preview = ImageOps.exif_transpose(image)
+            preview = eight_bit(ImageOps.exif_transpose(image))
             preview.thumbnail((160, 200))
             output = io.BytesIO()
             preview.convert("RGBA").save(output, format="PNG")

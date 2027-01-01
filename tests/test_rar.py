@@ -175,6 +175,15 @@ class RarImportTests(unittest.TestCase):
                     self.assertEqual(dict(db.execute("SELECT key, value FROM metadata"))["source_type"], "archive")
                     self.assertEqual([row["number"] for row in db.execute("SELECT * FROM pages")], [2])
 
+    def test_rar_macos_metadata_entries_are_ignored_not_pages(self):
+        source = write_rar(self.root / "finder.cbr", [
+            ("__MACOSX/book/._001.png", b"\x00\x05\x16\x07"), ("book/._002.png", b"\x00\x05\x16\x07"),
+            ("book/001.png", self.image),
+        ])
+        inventory = core.inspect_source(source)
+        self.assertEqual(inventory.pages, ["book/001.png"])
+        self.assertEqual(inventory.ignored, ["__MACOSX/book/._001.png", "book/._002.png"])
+
     def test_unsafe_duplicate_encrypted_and_multipart_rars_are_rejected(self):
         for version in (3, 5):
             for names in (["../page.png"], ["C:/page.png"], ["/page.png"], ["PAGE.png", "page.png"]):
@@ -224,8 +233,11 @@ class RarImportTests(unittest.TestCase):
         with patch.object(core.subprocess, "Popen", side_effect=OSError("cannot start")):
             with self.assertRaisesRegex(ValueError, "cannot start"):
                 core.create_project(source, inventory, 1, 1, extractor=Path("7z.exe"))
-        incomplete = next((self.root / "workspaces").iterdir())
-        self.assertFalse((incomplete / "project.sqlite3").exists())
+        self.assertEqual(list((self.root / "workspaces").iterdir()), [])
+        with patch.object(core, "ensure_seven_zip", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                core.create_project(source, inventory, 1, 1)
+        self.assertEqual(list((self.root / "workspaces").iterdir()), [])
         source.write_bytes(b"not an archive")
         with self.assertRaisesRegex(ValueError, "Cannot read RAR"):
             core.inspect_source(source)
@@ -240,8 +252,57 @@ class RarImportTests(unittest.TestCase):
         inventory = core.inspect_source(source)
         with self.assertRaisesRegex(ValueError, "Could not extract RAR page"):
             core.create_project(source, inventory, 1, 1, extractor=self.extractor)
-        incomplete = next((self.root / "workspaces").iterdir())
-        self.assertFalse((incomplete / "project.sqlite3").exists())
+        self.assertEqual(list((self.root / "workspaces").iterdir()), [])
+
+    def test_solid_rar_pages_are_extracted_in_one_pass(self):
+        if self.extractor is None:
+            self.skipTest("An installed RAR-capable 7-Zip is needed for the real extraction check.")
+        pages = [(f"p{number}.png", self.image + bytes([number])) for number in (3, 1, 2)]
+        source = write_rar(self.root / "solid.cbr", [pages[0], ("notes.txt", b"note"), *pages[1:]],
+                           main_flags=core.rarfile.RAR_MAIN_SOLID)
+        inventory = core.inspect_source(source)
+        destination = self.root / "owned.cbz"
+        with patch.object(core.subprocess, "Popen", wraps=core.subprocess.Popen) as popen:
+            core.convert_rar(source, destination, inventory, self.extractor)
+        self.assertEqual(popen.call_count, 1)
+        with zipfile.ZipFile(destination) as archive:
+            self.assertEqual(archive.namelist(), ["p1.png", "p2.png", "p3.png"])
+            self.assertEqual({name: archive.read(name) for name in archive.namelist()}, dict(pages))
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["owned.cbz", "solid.cbr"])
+
+    def test_misaligned_or_oversized_extractor_output_is_rejected(self):
+        class FakeProcess:
+            returncode = 0
+
+            def __init__(self, output):
+                self.stdout = io.BytesIO(output)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.stdout.close()
+
+            def kill(self):
+                self.returncode = 1
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        first, second = b"A" * 40, b"B" * 40
+        source = write_rar(self.root / "book.rar", [("a.png", first), ("b.png", second)])
+        inventory = core.inspect_source(source)
+        for output, message in ((second + first, "b.png|a.png.*checksum"), (first + second + b"x", "undeclared")):
+            with self.subTest(message=message):
+                destination = self.root / "owned.cbz"
+                with patch.object(core.subprocess, "Popen", return_value=FakeProcess(output)):
+                    with self.assertRaisesRegex(ValueError, message):
+                        core.convert_rar(source, destination, inventory, Path("7z.exe"))
+                self.assertFalse(destination.exists())
+                self.assertEqual([path.name for path in self.root.iterdir()], ["book.rar"])
 
     def test_cbr_gui_import_uses_owned_cbz_after_source_is_removed(self):
         if self.extractor is None:
@@ -249,22 +310,23 @@ class RarImportTests(unittest.TestCase):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         from PySide6.QtWidgets import QApplication, QDialog
         import app
+        import whole_book_ui
 
         application = QApplication.instance() or QApplication([])
         source = write_rar(self.root / "Book.cbr", [("page.png", self.image)], version=5)
         with patch.object(core, "ensure_seven_zip", return_value=self.extractor), \
-             patch.object(app, "PROJECTS", self.root / "projects"), \
-             patch.object(app.QFileDialog, "getOpenFileName", return_value=(str(source), "")), \
+             patch.object(whole_book_ui, "PROJECTS", self.root / "projects"), \
+             patch.object(whole_book_ui.QFileDialog, "getOpenFileName", return_value=(str(source), "")), \
              patch.object(app.Preflight, "exec", return_value=QDialog.DialogCode.Accepted), \
-             patch.object(app.QInputDialog, "getText", return_value=("Book", True)):
-            window = app.Window()
-            window.import_file_action.trigger()
+             patch.object(whole_book_ui.QInputDialog, "getText", return_value=("Book", True)):
+            window = whole_book_ui.WholeBookWindow()
+            window.import_file()
         self.assertIsNotNone(window.project)
         project = window.project
         self.assertFalse(window.image.pixmap().isNull())
         window.close()
         source.unlink()
-        reopened = app.Window()
+        reopened = whole_book_ui.WholeBookWindow()
         reopened.load_project(project)
         self.assertFalse(reopened.image.pixmap().isNull())
         reopened.close()

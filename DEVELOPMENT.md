@@ -30,10 +30,14 @@ protected blocks with review issues instead of being silently flattened. The
 importer converts supported OCR headings into visual heading levels when no
 accepted chapter classification exists. Visual headings do not imply a
 part/chapter/section or an outline entry. Documents containing them use model
-version 4; older documents and their undo history remain readable. Existing
+version 4; older documents remain readable. The first opening or edit of a
+project with the previous history format clears its undo/redo history in a
+write transaction, without changing its saved book. Existing
 saved documents are not automatically re-imported. The `.ocr-worker.lock`
 file is a persistent lock target, not a stale
 lock indicator; the operating system releases the lock when its owner exits.
+Source-piece offsets are indexed for Markdown rendering, and page assembly
+tracks its current length instead of repeatedly rebuilding the assembled text.
 
 After initialization, legacy editing, raw-page spelling rechecks, and legacy
 export are blocked to prevent divergent edits. Document commands support
@@ -50,10 +54,19 @@ decisions resolve linked "word join needs review" warnings, and rejected joins
 retain their fragment mapping when paragraph separators change. Commands update
 the book document and history, never legacy boundary tables or raw OCR. A
 pending boundary warning may also be marked resolved without changing text.
-Spelling rechecks in `book_spellcheck.py` inspect a saved model snapshot, keep
-existing decisions, and commit only against the original revision.
+Accepted removal anchors stay before text inserted at their position and follow
+edits on either side; edits crossing an anchor mark it stale. Formatting alone
+does not invalidate these empty anchors.
+Issue rechecks in `book_spellcheck.py` inspect a saved model snapshot and
+saved OCR chapter/removal evidence. The editor and book-changing actions are
+locked during the check, while navigation remains available; results commit
+only against the original revision, so changes from other windows cause a conflict.
+They remap safely identifiable chapter and removal records,
+revalidate joins, boundaries, and protected markup, remove unmappable records,
+and discover current spelling and join findings. Removing a record does not
+reverse its text or formatting changes; rechecks are undoable.
 `suggest_word_joins` in `book_document.py` also scans the current page boundaries
-during initialization and spelling recheck. It proposes pending joins from
+during initialization and issue recheck. It proposes pending joins from
 source-verified fragments, including styled text and Unicode hyphen variants,
 without consulting the dictionary or changing text. Existing joins and explicit
 paragraph decisions are preserved. Unsafe hyphenated boundaries receive manual
@@ -65,11 +78,27 @@ block text before atomic replacement; Markdown uses HTML for some structure
 and formatting. The legacy export path remains blocked for these projects.
 A deletion's original formatting can be restored through undo.
 
-The Qt view renders only non-default formatting after resetting its defaults.
-Text changes still save immediately in a write transaction. The editor supplies
-its previously loaded document to the save operation, which checks both the
-revision and saved content before using it for history; noncanonical or older
-serialization is validated through the normal decoder.
+The Qt view updates unchanged text and structure in place for review and style
+commands and for undo/redo, and applies single-block text insertions, deletions,
+and replacements in place when surrounding
+styles and structure are unchanged. Other changes use a full render with layout
+deferred until formatting is complete.
+The immutable document caches its assembled text and run offsets. Issue and outline lists
+reuse existing items when their order is unchanged, while updating labels,
+locations, pending navigation, and boundary previews. Commands refresh them
+immediately; typing defers the refresh by a short pause, and navigation that
+reads the lists (next issue, outline, mark correct) flushes a pending refresh first.
+Typing saves after a short idle pause; commands flush pending typing and save in
+a write transaction. The editor supplies its previously loaded document to the
+save operation, which checks both the revision and saved content before using it
+for history; noncanonical or older serialization is validated through the
+normal decoder. History stores compact
+reversible run edits, shared position shifts, and exceptions rather than
+copying every shifted block and review. Undo/redo verifies the saved document
+against the expected history state before applying changes. The canonical JSON
+and digest of recently saved documents are cached per item, so saves and
+undo/redo re-encode only changed items; the stored content is still compared
+in full, and a caller's copy that differs from it is ignored.
 
 Publication metadata is independent of document history and can be saved before
 OCR completes. The optional `publication_metadata` table is created on the
@@ -135,7 +164,7 @@ An interrupted process may leave an empty reservation; opening it reports an
 invalid project file rather than treating it as a valid save.
 
 `read_project_file` checks the extension, supported version, database path,
-and database-file existence before handing the workspace to `Window.load_project`.
+and database-file existence before handing the workspace to `WholeBookWindow.load_project`.
 This prevents SQLite's default connection behavior from creating a new empty
 database when a pointer is broken. The normal metadata/source validation and
 Markdown recovery checks still run after resolution. Database-file selection
@@ -148,8 +177,9 @@ Deleting a pointer does not delete the workspace.
 
 ## Text coordinates
 
-Core offsets are Python string indices, not byte offsets, grapheme positions,
-or scan coordinates. Replacement ranges are half-open: `[start, end)`.
+The legacy page-processing backend uses Python string indices, not byte offsets,
+grapheme positions, or scan coordinates. Replacement ranges are half-open:
+`[start, end)`.
 
 There are three distinct text spaces:
 
@@ -160,7 +190,7 @@ There are three distinct text spaces:
 2. **Reviewed page text:** `page_text` calls `reviewed_text`, applying only
    accepted suggestions in `(start, end, id)` order. Accepted ranges must not
    overlap or stop matching the raw source. Pending, rejected, and superseded
-   rows do not apply. This is the text the page editor edits.
+   rows do not apply.
 3. **Assembled book:** `assemble_book` adds chapter headings and resolves page
    boundaries. Positions in this output must not be used as page anchors.
 
@@ -178,10 +208,9 @@ Use the existing mapping helpers rather than adjusting stored offsets:
 - `applied_spans` and `visible_position` support page-edit mapping, including
   boundaries around existing replacements.
 
-Qt text cursors use UTF-16 code units. Chapter placement, navigation, and
-highlighting in `app.py` explicitly convert between those units and Python
-indices. Preserve those conversions, and verify that displayed text still
-matches reviewed text before mapping a cursor.
+Qt text cursors use UTF-16 code units. The whole-book editor's projection in
+`whole_book_ui.py` converts between those units and Python indices; preserve
+those conversions when changing editor position mapping.
 
 LanguageTool also reports UTF-16 offsets; `language_tool.py` converts them to
 Python offsets and validates the returned context. Findings without a
@@ -379,8 +408,9 @@ active book, when testing these contracts:
 - [Export tests](tests/test_exports.py): snapshot updates, heading promotion,
   overlap rollback before and after OCR completion, incremental legacy repair,
   post-commit file failures, and real document output.
-- [GUI tests](tests/test_gui.py): reopening and undo, missing feature tables,
-  visible generation failures, legacy overlap repair, and blocked stale export.
+- [Whole-book GUI tests](tests/test_whole_book_ui.py): import and reopening,
+  review and undo, project switching, and export behavior.
+- [RAR tests](tests/test_rar.py): archive handling and CBR import and reopening.
 - [Project-file tests](tests/test_project_files.py): read-only registration,
   duplicate names, relative-path portability, malformed or missing targets,
   and failed-write cleanup.

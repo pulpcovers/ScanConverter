@@ -4,7 +4,9 @@ import html
 import re
 import sqlite3
 import string
+from bisect import bisect_right
 from dataclasses import dataclass, replace
+from itertools import accumulate
 from pathlib import Path
 from typing import Literal
 
@@ -14,7 +16,7 @@ from markdown_it.token import Token
 import core
 from book_document import (
     Block, BlockKind, BookText, PageMarker, Review, SourceSpan, TextRun, VISUAL_HEADINGS, _range_parts,
-    create_document, load_document,
+    create_document, ensure_history_format, load_document,
     replace_text, resolve_as_literal, set_block_kind, suggest_word_joins,
 )
 from project_worker_lock import project_worker_lock
@@ -35,10 +37,14 @@ def _text(pieces: list[_Piece]) -> str:
     return "".join(piece.text for piece in pieces)
 
 
-def _slice(pieces: list[_Piece], start: int, end: int) -> list[_Piece]:
+def _slice(pieces: list[_Piece], start: int, end: int, ends: list[int] | None = None) -> list[_Piece]:
     result = []
-    position = 0
-    for piece in pieces:
+    if start >= end:
+        return result
+    index = bisect_right(ends, start) if ends is not None else 0
+    position = ends[index - 1] if ends is not None and index else 0
+    while index < len(pieces):
+        piece = pieces[index]
         following = position + len(piece.text)
         left, right = max(start, position), min(end, following)
         if left < right:
@@ -51,6 +57,7 @@ def _slice(pieces: list[_Piece], start: int, end: int) -> list[_Piece]:
         position = following
         if position >= end:
             break
+        index += 1
     return result
 
 
@@ -150,7 +157,8 @@ def _assemble(db: sqlite3.Connection, pages: list[sqlite3.Row],
 
     joins = {row["left_page"]: row for row in db.execute("SELECT * FROM page_joins")}
     boundaries = {row["left_page"]: row for row in db.execute("SELECT * FROM paragraph_boundaries")}
-    result = marked[pages[0]["number"]]
+    result = list(marked[pages[0]["number"]])
+    result_length = sum(len(piece.text) for piece in result)
     markers = [PageMarker(pages[0]["number"], 0)]
     for left, right in zip(pages, pages[1:]):
         left_number, right_number = left["number"], right["number"]
@@ -163,22 +171,41 @@ def _assemble(db: sqlite3.Connection, pages: list[sqlite3.Row],
         )
         right_pieces = marked[right_number]
         if outcome in {"word", "continue"}:
-            current, following = _text(result), _text(right_pieces)
-            left_end = len(current.rstrip()) - (1 if outcome == "word" else 0)
+            following = _text(right_pieces)
+            left_end = result_length
+            for piece in reversed(result):
+                trimmed = piece.text.rstrip()
+                left_end -= len(piece.text) - len(trimmed)
+                if trimmed:
+                    break
+            if outcome == "word":
+                left_end -= 1
             if left_end < 0:
                 raise ValueError(f"Pages {left_number}-{right_number}: invalid word join.")
-            result = _slice(result, 0, left_end)
-            markers = [replace(marker, position=left_end, ambiguous=True)
-                       if marker.position > left_end else marker for marker in markers]
+            while result_length > left_end:
+                piece = result.pop()
+                piece_start = result_length - len(piece.text)
+                if piece_start < left_end:
+                    result.extend(_slice([piece], 0, left_end - piece_start))
+                result_length = piece_start
+            result_length = left_end
+            for index in range(len(markers) - 1, -1, -1):
+                if markers[index].position <= left_end:
+                    break
+                markers[index] = replace(markers[index], position=left_end, ambiguous=True)
             if outcome == "continue":
                 result.append(_Piece(" ", "inserted"))
+                result_length += 1
             right_start = len(following) - len(following.lstrip())
-            markers.append(PageMarker(right_number, len(_text(result)), right_start > 0))
+            markers.append(PageMarker(right_number, result_length, right_start > 0))
             result.extend(_slice(right_pieces, right_start, len(following)))
+            result_length += len(following) - right_start
         else:
             result.append(_Piece("\n\n", "inserted"))
-            markers.append(PageMarker(right_number, len(_text(result))))
+            result_length += 2
+            markers.append(PageMarker(right_number, result_length))
             result.extend(right_pieces)
+            result_length += sum(len(piece.text) for piece in right_pieces)
     expected, warnings = core.assemble_book(db)
     if _text(result) != expected:
         raise ValueError("Source-tracked assembly differs from the current book preview.")
@@ -247,9 +274,28 @@ def _inline_operations(content: str, children: list[Token], base: int) -> list[t
     return operations
 
 
+def _normalize_newlines(text: str) -> tuple[str, list[int] | None]:
+    """Normalize CR line endings as markdown-it does, with a map back to source offsets."""
+    if "\r" not in text:
+        return text, None
+    parts: list[str] = []
+    origin: list[int] = []
+    position = 0
+    for match in re.finditer(r"\r\n?", text):
+        parts.append(text[position:match.start()])
+        origin.extend(range(position, match.start()))
+        parts.append("\n")
+        origin.append(match.start())
+        position = match.end()
+    parts.append(text[position:])
+    origin.extend(range(position, len(text) + 1))
+    return "".join(parts), origin
+
+
 class _Renderer:
     def __init__(self, pieces: list[_Piece]):
         self.pieces = pieces
+        self.piece_ends = list(accumulate(len(piece.text) for piece in pieces))
         self.markdown = _text(pieces)
         self.positions: list[int | None] = [None] * (len(self.markdown) + 1)
         self.uncertain = [False] * (len(self.markdown) + 1)
@@ -295,7 +341,7 @@ class _Renderer:
         if end < start or end > len(self.markdown):
             raise ValueError("Markdown source ranges are not ordered.")
         original = self.markdown[start:end]
-        source_pieces = _slice(self.pieces, start, end)
+        source_pieces = _slice(self.pieces, start, end, self.piece_ends)
         before = self.length
         if value == original:
             for piece in source_pieces:
@@ -314,33 +360,63 @@ class _Renderer:
                         self.length if offset == end - start else before, not exact)
         self.cursor = end
 
+    def _protect(self, raw_end: int, end: int, sources: tuple[SourceSpan, ...], reason: str) -> None:
+        block_start = self.length
+        raw = self.markdown[self.cursor:raw_end]
+        self.consume(raw_end, raw)
+        self.consume(end, "")
+        self.blocks.append(Block(f"block-{len(self.blocks) + 1}", "paragraph", block_start,
+                                 self.length, protected=True, sources=sources))
+        self.issues.append(Review(f"unsupported-{len(self.issues) + 1}", "unsupported", "pending",
+                                  raw, None, sources, block_start, self.length, details=(("reason", reason),)))
+
+    def _gap(self, start: int, end: int) -> None:
+        """Protect source text that no Markdown block covers, such as link reference definitions."""
+        text = self.markdown[start:end]
+        if not text.strip():
+            return
+        first = start + len(text) - len(text.lstrip())
+        first = max(start, max(self.markdown.rfind("\n", start, first),
+                               self.markdown.rfind("\r", start, first)) + 1)
+        last = start + len(text.rstrip())
+        while last < end and self.markdown[last] in " \t":
+            last += 1
+        if self.blocks:
+            self.inserted("\n\n")
+        self.consume(first, "")
+        self._protect(last, end, _sources(_slice(self.pieces, first, last, self.piece_ends)),
+                      "Markdown contains source text that is not part of a supported block.")
+
     def render(self) -> tuple[tuple[TextRun, ...], tuple[Block, ...], tuple[Review, ...]]:
+        # Parse CR-normalized text; ``source`` maps its offsets back to the assembled Markdown.
+        parsed, origin = _normalize_newlines(self.markdown)
+
+        def source(offset: int) -> int:
+            return origin[offset] if origin is not None else offset
+
         line_offsets = [0]
-        line_offsets.extend(match.end() for match in re.finditer("\n", self.markdown))
-        if line_offsets[-1] != len(self.markdown):
-            line_offsets.append(len(self.markdown))
-        tokens = MarkdownIt("commonmark").parse(self.markdown)
+        line_offsets.extend(match.end() for match in re.finditer("\n", parsed))
+        if line_offsets[-1] != len(parsed):
+            line_offsets.append(len(parsed))
+        tokens = MarkdownIt("commonmark").parse(parsed)
         roots = [token for token in tokens if token.level == 0 and token.map is not None]
         previous_end = 0
-        unsafe_gap = False
         for token in roots:
-            start, end = line_offsets[token.map[0]], line_offsets[token.map[1]]
-            if start < previous_end or self.markdown[previous_end:start].strip():
-                unsafe_gap = True
-                break
-            previous_end = end
-        unsafe_gap |= bool(self.markdown[previous_end:].strip())
-        if "\r" in self.markdown or "\0" in self.markdown or unsafe_gap:
-            sources = _sources(self.pieces)
-            self.consume(len(self.markdown), self.markdown)
-            if self.markdown:
-                self.blocks.append(Block("block-1", "paragraph", 0, self.length,
-                                         protected=True, sources=sources))
-                self.issues.append(Review(
-                    "unsupported-1", "unsupported", "pending", self.markdown, None, sources,
-                    0, self.length, details=(("reason", "Markdown contains unmapped source or unsupported line endings."),),
-                ))
-            return tuple(self.runs), tuple(self.blocks), tuple(self.issues)
+            start = line_offsets[token.map[0]]
+            if start < previous_end:
+                # Overlapping block maps are not expected; protect everything rather than guess.
+                sources = _sources(self.pieces)
+                self.consume(len(self.markdown), self.markdown)
+                if self.markdown:
+                    self.blocks.append(Block("block-1", "paragraph", 0, self.length,
+                                             protected=True, sources=sources))
+                    self.issues.append(Review(
+                        "unsupported-1", "unsupported", "pending", self.markdown, None, sources,
+                        0, self.length, details=(("reason", "Markdown block structure overlaps."),),
+                    ))
+                return tuple(self.runs), tuple(self.blocks), tuple(self.issues)
+            previous_end = line_offsets[token.map[1]]
+        previous_end = 0
         index = 0
         while index < len(tokens):
             token = tokens[index]
@@ -355,16 +431,21 @@ class _Renderer:
                     raise ValueError("Unclosed Markdown block.")
                 end_index += 1
             group = tokens[index:end_index]
-            start, end = line_offsets[token.map[0]], line_offsets[token.map[1]]
+            parsed_start, parsed_end = line_offsets[token.map[0]], line_offsets[token.map[1]]
+            start, end = source(parsed_start), source(parsed_end)
+            self._gap(previous_end, start)
+            previous_end = end
             if self.blocks:
                 self.inserted("\n\n")
             self.consume(start, "")
             block_start = self.length
-            block_pieces = _slice(self.pieces, start, end)
+            block_pieces = _slice(self.pieces, start, end, self.piece_ends)
             block_sources = _sources(block_pieces)
             chapter_ids = {piece.chapter for piece in block_pieces if piece.chapter is not None}
             kind: BlockKind = "paragraph"
             try:
+                if "\0" in self.markdown[start:end]:
+                    raise _Unsupported("Block contains a NUL character.")
                 if token.type == "hr":
                     kind = "scene_break"
                     self.consume(end, "")
@@ -384,13 +465,13 @@ class _Renderer:
                         raise _Unsupported(f"Unsupported Markdown block: {token.type}.")
                     if len(inline) != 1 or not inline[0].content:
                         raise _Unsupported("Block content cannot be mapped safely.")
-                    raw = self.markdown[start:end]
+                    raw = parsed[parsed_start:parsed_end]
                     content = inline[0].content
                     if raw.count(content) != 1:
                         raise _Unsupported("Block content does not have a unique source mapping.")
-                    content_start = start + raw.index(content)
-                    prefix = self.markdown[start:content_start]
-                    suffix = self.markdown[content_start + len(content):end]
+                    content_start = parsed_start + raw.index(content)
+                    prefix = parsed[parsed_start:content_start]
+                    suffix = parsed[content_start + len(content):parsed_end]
                     if kind == "paragraph":
                         valid_wrapper = not prefix.strip() and not suffix.strip()
                     elif kind == "quote":
@@ -405,11 +486,11 @@ class _Renderer:
                     if not valid_wrapper:
                         raise _Unsupported("Block markup cannot be mapped safely.")
                     operations = _inline_operations(content, inline[0].children or [], content_start)
-                    self.consume(content_start, "")
+                    self.consume(source(content_start), "")
                     for op_start, op_end, value, bold, italic in operations:
-                        if self.cursor != op_start:
+                        if self.cursor != source(op_start):
                             raise ValueError("Inline source ranges are not contiguous.")
-                        self.consume(op_end, value, bold, italic)
+                        self.consume(source(op_end), value, bold, italic)
                     self.consume(end, "")
             except _Unsupported as exc:
                 if self.cursor != start:
@@ -417,14 +498,7 @@ class _Renderer:
                 raw_end = end
                 while raw_end > start and self.markdown[raw_end - 1] in "\r\n":
                     raw_end -= 1
-                self.consume(raw_end, self.markdown[start:raw_end])
-                self.consume(end, "")
-                block_end = self.length
-                self.blocks.append(Block(f"block-{len(self.blocks) + 1}", "paragraph", block_start,
-                                         block_end, protected=True, sources=block_sources))
-                self.issues.append(Review(f"unsupported-{len(self.issues) + 1}", "unsupported", "pending",
-                                          self.markdown[start:raw_end], None, block_sources,
-                                          block_start, block_end, details=(("reason", str(exc)),)))
+                self._protect(raw_end, end, block_sources, str(exc))
                 index = end_index
                 continue
             block = Block(f"block-{len(self.blocks) + 1}", kind, block_start, self.length,
@@ -436,6 +510,7 @@ class _Renderer:
                     raise ValueError(f"Chapter {chapter_id}: heading spans multiple blocks.")
                 self.chapter_blocks[chapter_id] = block
             index = end_index
+        self._gap(previous_end, len(self.markdown))
         self.consume(len(self.markdown), "")
         return tuple(self.runs), tuple(self.blocks), tuple(self.issues)
 
@@ -743,6 +818,7 @@ def initialize_project(project: Path) -> tuple[BookText, int]:
             if db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'book_document'"
             ).fetchone():
+                ensure_history_format(db)
                 return load_document(db)
             _validate_selected_pages(db)
             book, _ = build_initial_document(db)

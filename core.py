@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -38,6 +39,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 MAX_PAGE_BYTES = 100 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_PIXELS = 100_000_000
+RAR_TIMEOUT_SECONDS = 120
+RAR_TIMEOUT_BYTES_PER_SECOND = 2 * 1024 * 1024
 PDF_DPI = 200
 WORD = re.compile(r"(?<![A-Za-z])[A-Za-z]+(?:['\u2019][A-Za-z]+)*(?![A-Za-z])")
 END_FRAGMENT = re.compile(r"(?<![A-Za-z])([A-Za-z]+)-\s*\Z")
@@ -77,6 +80,15 @@ def natural_key(name: str) -> list[tuple[int, object]]:
             for part in re.split(r"(\d+)", name)]
 
 
+def is_page_name(name: str) -> bool:
+    """Return whether a source entry name is a page image rather than macOS metadata."""
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    if not parts or any(part.casefold() == "__macosx" for part in parts[:-1]):
+        return False
+    # AppleDouble "._name" files carry Finder metadata, not image data.
+    return not parts[-1].startswith("._") and PurePosixPath(parts[-1]).suffix.casefold() in IMAGE_EXTENSIONS
+
+
 def validate_archive_name(name: str, seen: set[str]) -> None:
     posix = PurePosixPath(name.replace("\\", "/"))
     windows = PureWindowsPath(name)
@@ -99,7 +111,6 @@ def inspect_archive(path: Path) -> Inventory:
     with zipfile.ZipFile(path) as archive:
         for item in archive.infolist():
             name = item.orig_filename
-            posix = PurePosixPath(name.replace("\\", "/"))
             validate_archive_name(name, seen)
             if item.flag_bits & 1:
                 raise ValueError(f"Encrypted archive entry: {name}")
@@ -110,7 +121,7 @@ def inspect_archive(path: Path) -> Inventory:
                 raise ValueError("Archive exceeds the supported uncompressed size limits.")
             if item.file_size > 1024 * 1024 and item.file_size > max(1, item.compress_size) * 200:
                 raise ValueError(f"Suspicious compression ratio: {name}")
-            if posix.suffix.casefold() in IMAGE_EXTENSIONS:
+            if is_page_name(name):
                 pages.append(name)
             else:
                 ignored.append(name)
@@ -159,7 +170,7 @@ def inspect_rar(path: Path) -> Inventory:
                 raise ValueError("RAR archive exceeds the supported uncompressed size limits.")
             if item.file_size > 1024 * 1024 and item.file_size > max(1, item.compress_size) * 200:
                 raise ValueError(f"Suspicious compression ratio: {name}")
-            if PurePosixPath(name).suffix.casefold() in IMAGE_EXTENSIONS:
+            if is_page_name(name):
                 pages.append(name)
             else:
                 ignored.append(name)
@@ -173,57 +184,110 @@ def convert_rar(source: Path, destination: Path, inventory: Inventory, extractor
     before = source.stat()
     if inspect_rar(source) != inventory:
         raise ValueError("The RAR source changed after preflight. Import it again.")
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as output:
-        with open_rar(source) as archive:
-            for name in inventory.pages:
-                info = archive.getinfo(name)
-                # Stream into a fixed temporary file, never into paths supplied by the archive.
-                with tempfile.TemporaryFile(dir=destination.parent) as errors:
-                    try:
-                        with subprocess.Popen(
-                            [str(extractor), "x", "-so", "-spd", "-y", "-p", "--", str(source.resolve()), name],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
-                            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                        ) as process:
-                            timed_out = threading.Event()
-
-                            def stop_extraction() -> None:
-                                timed_out.set()
-                                process.kill()
-
-                            timer = threading.Timer(120, stop_extraction)
-                            timer.start()
-                            try:
-                                if process.stdout is None:
-                                    raise ValueError("The RAR extractor did not provide an output stream.")
-                                with process.stdout, output.open(name, "w") as page:
-                                    size = 0
-                                    while chunk := process.stdout.read(64 * 1024):
-                                        size += len(chunk)
-                                        if size > min(info.file_size, MAX_PAGE_BYTES):
-                                            raise ValueError(f"Extracted RAR page exceeds its declared size: {name}")
-                                        page.write(chunk)
-                                process.wait(timeout=120)
-                                if timed_out.is_set():
-                                    raise ValueError(f"RAR extraction timed out for page {name}.")
-                                if process.returncode != 0:
-                                    errors.seek(0)
-                                    detail = errors.read(2000).decode("utf-8", errors="replace")
-                                    raise ValueError(f"Could not extract RAR page {name}: {detail}")
-                                if size != info.file_size:
-                                    raise ValueError(f"RAR page is incomplete: {name}")
-                            finally:
-                                timer.cancel()
-                                timer.join()
-                                if process.poll() is None:
-                                    process.kill()
-                                    process.wait()
-                    except (OSError, subprocess.TimeoutExpired) as exc:
-                        raise ValueError(f"Could not extract RAR page {name}: {exc}") from exc
+    with open_rar(source) as archive:
+        entries = [item for item in archive.infolist() if item.is_file()]
+    indexes = {name: index for index, name in enumerate(inventory.pages)}
+    # A whole solid archive is decompressed once, so the deadline scales with its unpacked size.
+    timeout = RAR_TIMEOUT_SECONDS + sum(item.file_size for item in entries) / RAR_TIMEOUT_BYTES_PER_SECOND
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix="rar-pages-") as directory:
+        staging = Path(directory)
+        _extract_rar_entries(source, extractor, entries, indexes, staging, timeout)
+        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as output:
+            for name, index in indexes.items():
+                with (staging / f"{index:06d}.page").open("rb") as page, output.open(name, "w") as stored:
+                    shutil.copyfileobj(page, stored, 1024 * 1024)
     after = source.stat()
     if ((before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
             or inspect_archive(destination).pages != inventory.pages):
         raise ValueError("The RAR source changed during import. Import it again.")
+
+
+def _copy_rar_entry(stream: io.BufferedIOBase, item: rarfile.RarInfo, target: Path | None) -> str | None:
+    """Read exactly one entry's declared bytes from the extractor stream; return a failure kind."""
+    if item.CRC is not None:
+        digest, expected = rarfile.CRC32Context(), item.CRC
+    elif item.blake2sp_hash is not None:
+        digest, expected = rarfile.Blake2SP(), item.blake2sp_hash
+    else:
+        digest, expected = None, None
+    remaining = item.file_size
+    page = target.open("xb") if target is not None else None
+    try:
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                return "incomplete"
+            remaining -= len(chunk)
+            if digest is not None:
+                digest.update(chunk)
+            if page is not None:
+                page.write(chunk)
+    finally:
+        if page is not None:
+            page.close()
+    if digest is not None and digest.digest() != expected:
+        return "checksum"
+    return None
+
+
+def _extract_rar_entries(source: Path, extractor: Path, entries: list[rarfile.RarInfo],
+                         indexes: dict[str, int], staging: Path, timeout: float) -> None:
+    """Stream all file entries through one 7-Zip run, saving selected pages under index-based names."""
+    current = entries[0].filename if entries else ""
+    with tempfile.TemporaryFile(dir=staging) as errors:
+        try:
+            with subprocess.Popen(
+                [str(extractor), "x", "-so", "-spd", "-sns-", "-y", "-p", "--", str(source.resolve())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            ) as process:
+                timed_out = threading.Event()
+
+                def stop_extraction() -> None:
+                    timed_out.set()
+                    process.kill()
+
+                timer = threading.Timer(timeout, stop_extraction)
+                timer.start()
+                try:
+                    if process.stdout is None:
+                        raise ValueError("The RAR extractor did not provide an output stream.")
+                    problem = None
+                    with process.stdout:
+                        # 7-Zip writes entries in archive order; sizes and checksums detect any misalignment.
+                        for item in entries:
+                            current = item.filename
+                            index = indexes.get(current)
+                            problem = _copy_rar_entry(
+                                process.stdout, item, None if index is None else staging / f"{index:06d}.page")
+                            if problem is not None:
+                                break
+                        else:
+                            if process.stdout.read(1):
+                                problem = "extra"
+                        if problem in {"checksum", "extra"}:
+                            process.kill()
+                    process.wait(timeout=timeout)
+                    if timed_out.is_set():
+                        raise ValueError(f"RAR extraction timed out while reading {current}.")
+                    if problem == "checksum":
+                        raise ValueError(f"Could not extract RAR page {current}: its data failed the checksum.")
+                    if problem == "extra":
+                        raise ValueError("Could not extract RAR pages: the extractor returned undeclared data.")
+                    if process.returncode != 0:
+                        errors.seek(0)
+                        detail = errors.read(2000).decode("utf-8", errors="replace")
+                        raise ValueError(f"Could not extract RAR page {current}: {detail}")
+                    if problem == "incomplete":
+                        raise ValueError(f"RAR page is incomplete: {current}")
+                finally:
+                    timer.cancel()
+                    timer.join()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"Could not extract RAR page {current}: {exc}") from exc
 
 
 def inspect_folder(path: Path) -> Inventory:
@@ -234,7 +298,7 @@ def inspect_folder(path: Path) -> Inventory:
     for entry in path.iterdir():
         if entry.is_symlink():
             raise ValueError(f"Linked entries are not supported in image folders: {entry.name}")
-        if not entry.is_file() or entry.suffix.casefold() not in IMAGE_EXTENSIONS:
+        if not entry.is_file() or not is_page_name(entry.name):
             ignored.append(entry.name)
             continue
         if entry.name.casefold() in seen:
@@ -456,14 +520,44 @@ def create_project(source: Path, inventory: Inventory, first: int, last: int,
     if not name or any(ord(char) < 32 or ord(char) == 127 for char in name):
         raise ValueError("Enter a project name without control characters.")
     folder_name = safe_project_filename(name, max_length=48)
+    if not is_folder and source.suffix.casefold() in {".rar", ".cbr"} and extractor is None:
+        # Resolve (and possibly download) 7-Zip before creating anything on disk.
+        extractor = ensure_seven_zip(ROOT)
     WORKSPACES.mkdir(exist_ok=True)
     project = WORKSPACES / f"{folder_name}-{uuid.uuid4().hex}"
     project.mkdir()
+    try:
+        _populate_project(project, source, inventory, first, last, name, is_folder, extractor, whole_book)
+    except BaseException:
+        _discard_failed_workspace(project)
+        raise
+    return project
+
+
+def _discard_failed_workspace(project: Path) -> None:
+    """Remove a workspace that create_project made but could not finish."""
+    for attempt in range(5):
+        try:
+            shutil.rmtree(project)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if attempt == 4:
+                # The original import error is more useful than the cleanup failure, so only report this one.
+                print(f"Could not remove incomplete workspace {project}: {exc}", file=sys.stderr)
+                return
+            # Windows may briefly keep handles open (antivirus, indexer, just-closed archives).
+            time.sleep(0.2 * (attempt + 1))
+
+
+def _populate_project(project: Path, source: Path, inventory: Inventory, first: int, last: int,
+                      name: str, is_folder: bool, extractor: Path | None, whole_book: bool) -> None:
     source_type = "pdf" if not is_folder and source.suffix.casefold() == ".pdf" else "archive"
     owned_source = project / ("source.pdf" if source_type == "pdf" else "source.cbz")
     if is_folder:
         if inspect_folder(source) != inventory:
-            raise ValueError(f"Source changed during import; incomplete workspace: {project}")
+            raise ValueError("Source changed during import. Import it again.")
         with zipfile.ZipFile(owned_source, "w", compression=zipfile.ZIP_STORED) as archive:
             for entry in inventory.pages:
                 image_path = source / entry
@@ -473,9 +567,9 @@ def create_project(source: Path, inventory: Inventory, first: int, last: int,
                 archive.write(image_path, entry)
                 after = image_path.stat()
                 if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise ValueError(f"Image changed during import: {entry}; incomplete workspace: {project}")
+                    raise ValueError(f"Image changed during import: {entry}. Import it again.")
         if inspect_folder(source) != inventory or inspect_archive(owned_source).pages != inventory.pages:
-            raise ValueError(f"Source changed during import; incomplete workspace: {project}")
+            raise ValueError("Source changed during import. Import it again.")
     elif source.suffix.casefold() in {".rar", ".cbr"}:
         convert_rar(source, owned_source, inventory, extractor if extractor is not None else ensure_seven_zip(ROOT))
     else:
@@ -484,7 +578,7 @@ def create_project(source: Path, inventory: Inventory, first: int, last: int,
         shutil.copyfile(source, owned_source)
         # Inspect the owned copy to guard against a source changing after preflight.
         if inspect_source(owned_source) != inventory:
-            raise ValueError(f"Source changed during import; incomplete workspace: {project}")
+            raise ValueError("Source changed during import. Import it again.")
     with connect(project) as db:
         db.executescript("""
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -514,7 +608,28 @@ def create_project(source: Path, inventory: Inventory, first: int, last: int,
         ensure_suggestion_originals(db)
         ensure_spelling_tables(db)
         ensure_page_edit_tables(db)
-    return project
+
+
+def eight_bit(image: Image.Image) -> Image.Image:
+    """Scale 16-bit and 32-bit integer grayscale images to mode "L".
+
+    Pillow's convert() clips these modes at 255 instead of scaling them, which turns most
+    pixels white. The source bit depth is inferred from the value range so that 8-bit data
+    stored in a 32-bit container keeps its values.
+    """
+    if image.mode != "I" and not image.mode.startswith("I;16"):
+        return image
+    wide = image.convert("I")
+    low, high = wide.getextrema()
+    if low >= 0 and high <= 255:
+        return wide.convert("L")
+    # point() truncates, so 0.5 is added to round to the nearest 8-bit value.
+    if low >= 0 and high <= 65535:
+        return wide.point(lambda value: value / 257 + 0.5).convert("L")
+    if low >= 0:
+        return wide.point(lambda value: value / 8421504.5 + 0.5).convert("L")
+    # Negative values: map the full signed 32-bit range onto 0-255.
+    return wide.point(lambda value: value / 16843009 + 128).convert("L")
 
 
 def page_image(project: Path, entry: str) -> Image.Image:
@@ -550,7 +665,7 @@ def page_image(project: Path, entry: str) -> Image.Image:
             if getattr(image, "n_frames", 1) != 1:
                 raise ValueError("Multi-frame images are not supported. Split the frames into separate files.")
             image.load()
-            return ImageOps.exif_transpose(image).convert("RGB")
+            return eight_bit(ImageOps.exif_transpose(image)).convert("RGB")
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError(f"Cannot read page image: {exc}") from exc
 

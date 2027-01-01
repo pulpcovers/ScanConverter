@@ -114,7 +114,7 @@ def main():
                              ("end", eligible[-1])):
             position = block.start + 5
             cursor = window.editor.textCursor()
-            cursor.setPosition(window.projection.qt[window.projection.to_display[position]])
+            cursor.setPosition(window.projection.qt[window.projection.display_position(position)])
             window.editor.setTextCursor(cursor)
             before = window.book.text
             _, elapsed = timed(lambda: QTest.keyClicks(window.editor, "x"))
